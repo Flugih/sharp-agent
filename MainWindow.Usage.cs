@@ -32,81 +32,75 @@ public partial class MainWindow
         _usageLoading = null;
         _usageError = error;
         _usageUnavailable |= unavailable;
-        UpdateBalanceIndicator();
-        if (FlyoutShows(UsageCard)) BuildUsagePanel();
+        UpdateUsageFlyout();
     }
 
-    private void UpdateBalanceIndicator()
+    private void UpdateUsageFlyout()
     {
-        var provider = _config.Provider;
-        var snapshot = _usage.Last;
-        bool tooken = provider == AgentProvider.Tooken, warning = provider switch
-        {
-            AgentProvider.ChatGpt => (_provider as ChatGptClient)?.LimitMessage != null,
-            AgentProvider.Groq => (_provider as ChatApiClient)?.Limits is { } limits && (Low(limits.RequestsLeft, limits.Requests) || Low(limits.TokensLeft, limits.Tokens)),
-            _ => snapshot != null && LimitReached(snapshot) != null,
-        };
-        var text = provider switch
-        {
-            AgentProvider.Tooken => snapshot != null ? Tr("Баланс ", "Balance ") + Tokens.Format(snapshot.Balance) : Tr("Баланс и расход", "Balance and usage"),
-            AgentProvider.ChatGpt or AgentProvider.Groq => Tr("Лимиты ", "Limits for ") + ProviderName(provider),
-            _ => Tr("Расход ", "Usage for ") + ProviderName(provider),
-        };
-        BalanceButton.Visibility = VisibleIf(!(tooken && _usageUnavailable));
-        BalanceText.Text = text;
-        if (warning) BalanceButton.Paint(ForegroundProperty, "Warning");
-        else BalanceButton.ClearValue(ForegroundProperty);
-        BalanceButton.ToolTip = (tooken ? Tr("Баланс и расход", "Balance and usage") : text) + " (Ctrl+B)";
-        AutomationProperties.SetName(BalanceButton, provider switch
-        {
-            AgentProvider.ChatGpt when warning => text + Tr(": подписка сейчас ограничена", ": subscription is currently limited"),
-            AgentProvider.Groq when warning => text + Tr(" почти исчерпаны", " are nearly exhausted"),
-            AgentProvider.Tooken when snapshot != null => Tr($"Баланс {Tokens.Format(snapshot.Balance)} токенов", $"Balance: {Tokens.Format(snapshot.Balance)} tokens") + (warning ? Tr(", лимит расхода исчерпан", ", usage limit reached") : ""),
-            _ => text,
-        } + Tr(". Открыть подробности", ". Open details"));
+        if (!IsShown(FlyoutLayer)) return;
+        if (UsagePanel.IsKeyboardFocusWithin) UsageCard.Focus();
+        BuildUsagePanel();
     }
 
     private static bool Low(long? left, long? limit) => left != null && limit is > 0 && left < limit * 0.1;
 
-    private void Balance_Click(object sender, RoutedEventArgs e)
+    private void Context_Click(object sender, RoutedEventArgs e)
     {
-        if (SettingsOpen) return;
-        if (FlyoutShows(UsageCard)) CloseFlyout();
-        else if (_provider == null) ShowToast(NotReadyText(), ToastKind.Warning);
-        else if (_config.Provider == AgentProvider.Tooken && _usageUnavailable) ShowToast(Tr("Этот сервер не сообщает баланс и расход", "This provider does not report balance or usage"));
-        else
+        if (_agent == null || SettingsOpen) return;
+        if (IsShown(FlyoutLayer))
         {
-            BuildUsagePanel();
-            ShowFlyout(UsageCard, BalanceButton);
-            if (_usage.Last is not { } last || DateTime.Now - last.RefreshedAt > TimeSpan.FromSeconds(30)) _ = RefreshUsageAsync();
+            CloseFlyout();
+            return;
         }
+        if (_usage.Last is not { } last || DateTime.Now - last.RefreshedAt > TimeSpan.FromSeconds(30)) _ = RefreshUsageAsync();
+        BuildUsagePanel();
+        FlyoutLayer.Visibility = Visibility.Visible;
+        if (InputManager.Current.MostRecentInputDevice is KeyboardDevice)
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (IsShown(FlyoutLayer) && !UsageCard.MoveFocus(new(FocusNavigationDirection.First))) UsageCard.Focus();
+            }, DispatcherPriority.Input);
+    }
+
+    void CloseFlyout()
+    {
+        if (!IsShown(FlyoutLayer)) return;
+        bool hadFocus = FlyoutLayer.IsKeyboardFocusWithin;
+        FlyoutLayer.Visibility = Visibility.Collapsed;
+        if (hadFocus) ContextButton.Focus();
+    }
+
+    void FlyoutLayer_MouseDown(object s, MouseButtonEventArgs e)
+    {
+        if (ReferenceEquals(e.OriginalSource, FlyoutLayer)) CloseFlyout();
     }
 
     private void UpdateContextBanner()
     {
-        if (ContextUsage() is >= ContextWarning and var used)
+        var usage = ContextUsage(_agent.Totals().ContextTokens, ContextWindow(CurrentModel()));
+        bool warning = usage >= ContextWarning;
+        ContextStatusText.Text = Tr("Контекст: ", "Context: ") + (usage is { } ratio ? Tokens.Percent(ratio) : _agent.History.Count == 0 ? "0%" : "—");
+        ContextStatusMeter.Value = usage ?? 0;
+        ContextStatusMeter.SetResourceReference(ForegroundProperty, warning ? "Warning" : "AccentText");
+        if (usage is >= ContextWarning and var used)
             ShowBanner("context", Glyphs.Warning, Tr("Память модели почти заполнена", "Model context is nearly full"),
                 Tr($"Переписка занимает {Tokens.Percent(used)} памяти модели. Начните новый чат, чтобы агент не терял начало разговора.", $"This chat uses {Tokens.Percent(used)} of the model’s context. Start a new chat to free up context."), Tr("Новый чат", "New chat"), StartNewChat, warning: true);
         else HideBanner("context");
+        UpdateUsageFlyout();
     }
 
-    private double? ContextUsage() =>
-        _agent.Totals().ContextTokens is > 0 and var context && CurrentModel() is { } model && _models.TryGetValue(model, out var info) && info.ContextTokens is > 0 and var window
-            ? (double)context / window
-            : null;
+    private long ContextWindow(string? model) => model != null && _models.TryGetValue(model, out var info) ? info.ContextTokens ?? 0 : 0;
+
+    private double? ContextUsage(long tokens, long window) => window > 0 && (tokens > 0 || _agent.History.Count == 0) ? (double)tokens / window : null;
 
     private void BuildUsagePanel()
     {
         UsagePanel.Children.Clear();
+        AddHeader(Tr("Контекст и расход токенов", "Context and token usage"));
+        AddChatSection();
         if (_provider is ChatGptClient chat) BuildPlanPanel(chat);
         else if (_provider is ChatApiClient groq && _config.Provider == AgentProvider.Groq) BuildGroqPanel(groq.Limits);
-        else if (_config.Provider == AgentProvider.Tooken) BuildBalancePanel();
-        else
-        {
-            AddHeader(Tr("Расход ", "Usage for ") + ProviderName(_config.Provider));
-            if (!AddPlaceholder(_agent.Totals() is { PromptTokens: 0, CompletionTokens: 0 }, Tr("Расход появится после первого ответа модели.", "Usage will appear after the first model response.")))
-                AddChatSection();
-        }
+        else if (_provider != null && _config.Provider == AgentProvider.Tooken) BuildBalancePanel();
         AddRunTimeline();
     }
 
@@ -211,7 +205,7 @@ public partial class MainWindow
             refresh.Click += (_, _) =>
             {
                 _ = RefreshUsageAsync();
-                BuildUsagePanel();
+                UpdateUsageFlyout();
             };
             DockPanel.SetDock(refresh, Dock.Right);
             header.Children.Add(refresh);
@@ -225,7 +219,6 @@ public partial class MainWindow
         if (!empty) return false;
         AddUsage(UsageNote(UsageLoading ? Tr("Загружаю данные…", "Loading data…") : _usageError != null ? Tr("Не удалось получить данные: ", "Could not load data: ") + _usageError : waiting,
             _usageError != null && !UsageLoading ? "DangerText" : "TextSoft"));
-        AddChatSection();
         return true;
     }
 
@@ -234,9 +227,11 @@ public partial class MainWindow
 
     private void BuildBalancePanel()
     {
-        AddHeader(Tr("Баланс tooken.club", "tooken.club balance"), true);
+        AddUsage(Divider());
+        AddHeader(Tr("Баланс tooken.club", "tooken.club balance"), !_usageUnavailable);
         var snapshot = _usage.Last;
-        if (AddPlaceholder(snapshot == null, Tr("Данных пока нет.", "No data yet."))) return;
+        if (AddPlaceholder(snapshot == null, _usageUnavailable ? Tr("Этот сервер не сообщает баланс и расход", "This provider does not report balance or usage")
+                : Tr("Данных пока нет.", "No data yet."))) return;
         AddUsage(new TextBlock
         {
             Margin = new Thickness(0, 0, 0, 8),
@@ -260,7 +255,6 @@ public partial class MainWindow
             AddUsage(Caption(days < 1 ? Tr("При расходе как за последнюю неделю баланса не хватит и на день", "At last week’s rate the balance will last less than one day.")
                 : Tr($"При расходе как за последнюю неделю хватит примерно на {Plural(days, "день", "дня", "дней")}", $"At last week’s rate the balance will last about {days} {(days == 1 ? "day" : "days")}."), 4));
         }
-        AddChatSection();
         AddUsage(Divider());
         if (_config.DayLimit == null && _config.MonthLimit == null)
             AddUsage(new TextBlock
@@ -278,23 +272,23 @@ public partial class MainWindow
 
     private void BuildPlanPanel(ChatGptClient chat)
     {
+        AddUsage(Divider());
         AddHeader(Tr("Подписка ChatGPT", "ChatGPT subscription"));
         if (_chatGpt.Label is { } label) AddUsage(Caption(label, bottom: 8));
         bool allowed = _chatGpt.PlanAllowed;
         AddUsage(Row(Tr("Использование подписки", "Subscription access"), allowed ? Tr("разрешено", "Granted") : Tr("не разрешено", "Denied"), warning: !allowed),
             UsageNote(chat.LimitMessage ?? Tr("Сколько подписки уходит на Sharp Agent и какие у него лимиты, показывают настройки ChatGPT.", "Open ChatGPT settings to see Sharp Agent’s subscription usage and limits."),
                 chat.LimitMessage != null ? "Warning" : "TextSoft"));
-        AddChatSection();
         AddFooter(null, Tr("Управлять использованием", "Manage usage"), ChatGptClient.UsageUrl);
     }
 
     private void BuildGroqPanel(GroqLimits? limits)
     {
+        AddUsage(Divider());
         AddHeader(Tr("Лимиты Groq", "Groq limits"));
         if (AddPlaceholder(limits == null, Tr("Лимиты появятся после первого ответа модели.", "Limits will appear after the first model response."))) return;
         AddQuota(Tr("Запросов в сутки", "Requests per day"), limits!.RequestsLeft, limits.Requests, limits.RequestsReset);
         AddQuota(Tr("Токенов в минуту", "Tokens per minute"), limits.TokensLeft, limits.Tokens, limits.TokensReset);
-        AddChatSection();
         AddFooter(limits.Updated, Tr("Консоль Groq", "Groq console"), "https://console.groq.com");
     }
 
@@ -310,14 +304,24 @@ public partial class MainWindow
     {
         var totals = _agent.Totals();
         var model = CurrentModel();
+        long window = ContextWindow(model);
+        var contextTitle = Tr("Память модели", "Model context");
+        var contextTokens = totals.ContextTokens.ToString("N0", UiLanguage.Culture);
+        if (ContextUsage(totals.ContextTokens, window) is { } used)
+        {
+            bool full = used >= ContextWarning;
+            var limit = window.ToString("N0", UiLanguage.Culture);
+            AddUsage(Row(contextTitle, Tr("занято ", "used ") + Tokens.Percent(used)), Meter(used, full),
+                Caption(Tr($"{contextTokens} из {limit} токенов.", $"{contextTokens} of {limit} tokens.") +
+                    (full ? Tr(" Скоро чат перестанет помещаться — начните новый.", " Start a new chat to free up context.") : ""), 4, 8));
+        }
+        else if (totals.ContextTokens > 0) AddUsage(Row(contextTitle, contextTokens + Tr(" токенов", " tokens")));
         long chatTokens = totals.PromptTokens + totals.CompletionTokens;
         bool tooken = _config.Provider == AgentProvider.Tooken;
         var rate = tooken && model != null ? _usage.RateOf(model) : null;
-        if (chatTokens == 0 && rate == null) return;
-        AddUsage(Divider());
+        AddUsage(Row(Tr("Этот чат", "This chat"), chatTokens.ToString("N0", UiLanguage.Culture) + Tr(" токенов", " tokens")));
         if (chatTokens > 0)
         {
-            AddUsage(Row(Tr("Этот чат", "This chat"), Tokens.Format(chatTokens) + Tr(" токенов", " tokens")));
             if (totals.Requests > 0)
                 AddUsage(Caption(Tr($"Вход: {Tokens.Format(totals.PromptTokens)} · Выход: {Tokens.Format(totals.CompletionTokens)} · Учтено запросов: {totals.Requests}",
                     $"Input: {Tokens.Format(totals.PromptTokens)} · Output: {Tokens.Format(totals.CompletionTokens)} · Requests recorded: {totals.Requests}"), 2));
@@ -327,12 +331,6 @@ public partial class MainWindow
                 AddUsage(Caption(Tr($"Из выхода на рассуждение: {Tokens.Format(totals.ReasoningTokens)}", $"Reasoning output: {Tokens.Format(totals.ReasoningTokens)}"), 2));
             if (tooken && totals.TokensByModel.Where(pair => pair.Key.Provider == AgentProvider.Tooken).Sum(pair => pair.Value * (_usage.RateOf(pair.Key.Model) ?? 0)) is >= 1 and var charged)
                 AddUsage(Caption(Tr($"С баланса за него списано около {Tokens.Format((long)Math.Round(charged))}", $"Charged about {Tokens.Format((long)Math.Round(charged))} tokens"), 2));
-        }
-        if (model != null && ContextUsage() is { } used && _models.TryGetValue(model, out var info))
-        {
-            bool full = used >= ContextWarning;
-            AddUsage(Row(Tr("Память модели", "Model context"), Tr("занято ", "used ") + Tokens.Percent(used), topMargin: 8), Meter(used, full),
-                Caption($"{Tokens.Format(totals.ContextTokens)} из {Tokens.Format(info.ContextTokens ?? 0)} токенов." + (full ? Tr(" Скоро чат перестанет помещаться — начните новый.", " Start a new chat to free up context.") : ""), 4));
         }
         if (rate is { } factor)
         {

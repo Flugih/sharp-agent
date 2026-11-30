@@ -15,6 +15,57 @@ sealed class DocumentInUseException(string path, IOException cause) : IOExceptio
 public static class OfficeText
 {
     const int MaxChars = 2_000_000;
+    const int MaxScanBytes = 12_000_000, MaxScanBatchBytes = 32_000_000;
+    internal sealed record WordScan(int Number, string Part, byte[]? Bytes);
+
+    internal static (int Total, List<WordScan> Scans) WordScans(string path, int start, int count, bool includeImages, CancellationToken ct)
+    {
+        const string document = "word/document.xml";
+        try
+        {
+            using var archive = ZipFile.OpenRead(path);
+            if (archive.GetEntry(document) is not { } main) throw new ToolException("В файле нет основного текста (word/document.xml).");
+            var relations = Relations(archive, document).Where(relation => !relation.External && relation.Type.EndsWith("/image", StringComparison.Ordinal))
+                .DistinctBy(relation => relation.Id).ToDictionary(relation => relation.Id, relation => relation.Target);
+            var parts = new List<ZipArchiveEntry>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            if (relations.Count > 0)
+            {
+                using var reader = Open(main);
+                while (Next(reader))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (reader.NodeType != XmlNodeType.Element || reader.LocalName is not ("blip" or "imagedata")) continue;
+                    var id = RelationshipId(reader, reader.LocalName == "blip" ? "embed" : "id");
+                    if (id != null && relations.TryGetValue(id, out var target) && ResolvePart(archive, document, target) is { } part &&
+                        Path.GetExtension(part.Name).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".bmp" or ".tif" or ".tiff" or ".gif" or ".webp" &&
+                        seen.Add(part.FullName)) parts.Add(part);
+                }
+            }
+            var scans = new List<WordScan>();
+            long bytes = 0;
+            int end = (int)Math.Min(parts.Count, (long)start - 1 + count);
+            for (int index = start - 1; index < end; index++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var entry = parts[index];
+                if (entry.Length is <= 0 or > MaxScanBytes || bytes + entry.Length > MaxScanBatchBytes) continue;
+                bytes += entry.Length;
+                byte[]? image = null;
+                if (includeImages)
+                {
+                    image = new byte[(int)entry.Length];
+                    using var input = entry.Open();
+                    input.ReadExactly(image);
+                }
+                scans.Add(new(index + 1, entry.FullName, image));
+            }
+            return (parts.Count, scans);
+        }
+        catch (IOException ex) when (DocumentInUseException.Matches(ex)) { throw new DocumentInUseException(path, ex); }
+        catch (InvalidDataException) { throw new ToolException("Файл повреждён или защищён паролем — извлечь изображения не удалось."); }
+        catch (XmlException ex) { throw new ToolException("Не удалось разобрать изображения документа: " + ex.Message); }
+    }
 
     public static string? Extract(string path)
     {
@@ -189,8 +240,8 @@ public static class OfficeText
             uri.Scheme is "http" or "https" && uri.UserInfo.Length == 0 ? uri.GetLeftPart(UriPartial.Path) : null))
         .Where(link => link.Url != null).DistinctBy(link => link.Id).ToDictionary(link => link.Id, link => link.Url!);
 
-    static string? RelationshipId(XmlReader reader) => reader.GetAttribute("id", "http://schemas.openxmlformats.org/officeDocument/2006/relationships") ??
-        reader.GetAttribute("id", "http://purl.oclc.org/ooxml/officeDocument/relationships");
+    static string? RelationshipId(XmlReader reader, string attribute = "id") => reader.GetAttribute(attribute, "http://schemas.openxmlformats.org/officeDocument/2006/relationships") ??
+        reader.GetAttribute(attribute, "http://purl.oclc.org/ooxml/officeDocument/relationships");
 
     static ZipArchiveEntry? ResolvePart(ZipArchive archive, string document, string target) =>
         Uri.TryCreate(new Uri("https://package/" + document), target, out var uri) && uri.Host == "package" && uri.Scheme == "https"

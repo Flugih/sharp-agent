@@ -16,6 +16,11 @@ public partial class MainWindow
     Button? _readingButton;
     CancellationTokenSource? _localPlaybackStop;
     Task _localPlayback = Task.CompletedTask;
+    Task _playbackWork = Task.CompletedTask;
+    LocalVoice? _playbackVoice;
+    (string Russian, string English, bool Silero, bool Ryan) _playbackVoices;
+    readonly DispatcherTimer _playbackIdle = new() { Interval = TimeSpan.FromMinutes(2) };
+    readonly AudioDucking _voiceDucking = new();
 
     void VoiceSpeed_Click(object sender, RoutedEventArgs e) => PickChoice(VoiceSpeedButton, VoiceSpeeds, _settingsVoiceSpeed, speed =>
     {
@@ -94,7 +99,8 @@ public partial class MainWindow
                 SetReadingButton(null);
                 return;
             }
-            var text = new TextRange(answer.Document.ContentStart, answer.Document.ContentEnd).Text;
+            var text = string.Join("\n", answer.Document.Blocks.Where(block => block is not BlockUIContainer { Child: CodeBlockView })
+                .Select(block => new TextRange(block.ContentStart, block.ContentEnd).Text));
             text = Regex.Replace(text, @"[\uE000-\uF8FF\uFFFC]", "").Trim();
             if (text.Length == 0) return;
             PlayLocalVoice([(text, _agent.ReplyLanguageFor(text))], _state.VoiceSpeed, _state.RussianVoice, _state.EnglishVoice, button);
@@ -140,54 +146,100 @@ public partial class MainWindow
                 ToastKind.Info, Tr("Настройки", "Settings"), () => OpenSettings(VoicePackageButton));
             return;
         }
+        _playbackIdle.Stop();
         _localPlaybackStop?.Cancel();
         var stop = _localPlaybackStop = new();
         SetReadingButton(button, loading: true);
         _localPlayback = PlayLocalVoiceAsync(_localPlayback, stop, phrases, speed, russianVoice, englishVoice, button);
     }
 
+    void WarmReadAloud(string? text = null)
+    {
+        if (!IsVisible || _talk != null || VoiceShown || !MicButton.IsEnabled || !_localPlayback.IsCompleted || !VoicePackage.SpeechReady) return;
+        _playbackIdle.Stop();
+        _localPlayback = WarmReadAloudAsync(_agent.ReplyLanguageFor(text));
+    }
+
+    async Task WarmReadAloudAsync(ReplyLanguage language)
+    {
+        try
+        {
+            var voice = PlaybackVoice(_state.RussianVoice, _state.EnglishVoice);
+            await (_playbackWork = Task.Run(() => voice.PrepareSpeech(language)));
+        }
+        catch (Exception ex)
+        {
+            App.LogError(ex);
+            ReleasePlaybackVoice();
+        }
+        if (_localPlaybackStop == null && _playbackVoice != null) _playbackIdle.Start();
+    }
+
+    LocalVoice PlaybackVoice(string? russianVoice, string? englishVoice)
+    {
+        var russian = LocalVoice.RussianVoice(russianVoice);
+        var english = LocalVoice.EnglishVoice(englishVoice);
+        var voices = (russian, english, russian != "denis" && VoicePackage.SileroReady, english == "ryan" && VoicePackage.RyanReady);
+        if (_playbackVoice != null && _playbackVoices == voices) return _playbackVoice;
+        ReleasePlaybackVoice();
+        _playbackVoices = voices;
+        return _playbackVoice = new(russianVoice: russian, englishVoice: english);
+    }
+
+    void ReleasePlaybackVoice()
+    {
+        _playbackIdle.Stop();
+        if (_playbackVoice is not { } voice) return;
+        _playbackVoice = null;
+        _ = _playbackWork.ContinueWith(_ =>
+        {
+            try { voice.Dispose(); }
+            catch (Exception ex) { App.LogError(ex); }
+        }, TaskScheduler.Default);
+    }
+
     async Task PlayLocalVoiceAsync(Task previous, CancellationTokenSource stop, (string Text, ReplyLanguage Language)[] phrases, double speed,
         string? russianVoice, string? englishVoice, Button? button)
     {
+        bool duck = _state.DuckOtherApps && button != PreviewVoiceButton;
         using (stop)
         {
             try
             {
                 await previous;
                 stop.Token.ThrowIfCancellationRequested();
-                using var voice = new LocalVoice(russianVoice: russianVoice, englishVoice: englishVoice);
+                var voice = PlaybackVoice(russianVoice, englishVoice);
                 Action? playbackStarted = null;
-                if (button != null && button != PreviewVoiceButton) playbackStarted = () =>
+                if (duck || button != null && button != PreviewVoiceButton) playbackStarted = () =>
                 {
                     playbackStarted = null;
                     _ = Dispatcher.InvokeAsync(() =>
                     {
-                        if (_localPlaybackStop == stop && !stop.IsCancellationRequested) SetReadingButton(button);
+                        if (_localPlaybackStop != stop || stop.IsCancellationRequested) return;
+                        if (duck) _voiceDucking.Start();
+                        SetReadingButton(button);
                     });
                 };
-                foreach (var (text, language) in phrases)
-                    for (int at = 0; at < text.Length;)
-                    {
-                        int length = Math.Min(500, text.Length - at);
-                        if (at + length < text.Length &&
-                            text.LastIndexOfAny(['\n', ' ', '.', '!', '?'], at + length - 1, length) is var end && end >= at + 100)
-                            length = end + 1 - at;
-                        var chunk = text.Substring(at, length).Trim();
-                        at += length;
-                        if (chunk.Length > 0) await voice.SpeakAsync(chunk, language, speed, stop.Token, playbackStarted: playbackStarted);
-                    }
+                await (_playbackWork = Task.Run(async () =>
+                {
+                    foreach (var (text, language) in phrases)
+                        await voice.SpeakAsync(text, language, speed, stop.Token, playbackStarted: playbackStarted).ConfigureAwait(false);
+                }, stop.Token));
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
             catch (Exception ex)
             {
                 App.LogError(ex);
+                ReleasePlaybackVoice();
                 ShowToast(Tr("Не удалось озвучить текст.", "Could not read the text aloud."), ToastKind.Error);
             }
             finally
             {
+                if (duck) _voiceDucking.Stop();
                 if (_localPlaybackStop == stop)
                 {
                     _localPlaybackStop = null;
+                    if (_playbackVoice != null) _playbackIdle.Start();
                     SetReadingButton(null);
                 }
             }

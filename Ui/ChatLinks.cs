@@ -84,17 +84,23 @@ public sealed class ChatLinks(Window owner, PathRefs paths, Action<string> openI
     public TextBlock FileRef(string path, string? text = null)
     {
         var name = text ?? DisplayName(path);
-        var pen = new Pen { Thickness = 1, DashStyle = DashStyles.Dot };
         var link = new Hyperlink(new Run(name))
         {
             ToolTip = HintFor(path), Style = LinkStyle, ContextMenu = FileActions.BuildMenu(owner, path),
-            TextDecorations = [new TextDecoration { Location = TextDecorationLocation.Underline, Pen = pen }],
-        }.Paint(TextElement.ForegroundProperty, "TextSoft");
-        BindingOperations.SetBinding(pen, Pen.BrushProperty, new Binding(nameof(link.Foreground)) { Source = link });
+        };
+        StyleFileReference(link);
         AutomationProperties.SetName(link, (Directory.Exists(path) ? Tr("Папка ", "Folder ") : Tr("Файл ", "File ")) + name);
         link.Click += (_, _) => Click(path);
         FileActions.EnableDragOut(link, path);
         return new TextBlock(link) { TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+    }
+
+    internal static void StyleFileReference(Inline text)
+    {
+        text.Paint(TextElement.ForegroundProperty, "TextSoft");
+        var pen = new Pen { Thickness = 1, DashStyle = DashStyles.Dot };
+        BindingOperations.SetBinding(pen, Pen.BrushProperty, new Binding(nameof(text.Foreground)) { Source = text });
+        text.TextDecorations = [new TextDecoration { Location = TextDecorationLocation.Underline, Pen = pen }];
     }
 
     public static string DisplayName(string path)

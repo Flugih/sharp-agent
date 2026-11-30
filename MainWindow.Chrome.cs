@@ -91,6 +91,13 @@ public partial class MainWindow
 
     void Window_SizeChanged(object s, SizeChangedEventArgs e)
     {
+        if (e.WidthChanged && StatusActions != null)
+        {
+            bool stacked = e.NewSize.Width < 960;
+            Grid.SetRow(StatusActions, stacked ? 1 : 0);
+            Grid.SetColumn(StatusActions, stacked ? 0 : 1);
+            Grid.SetColumnSpan(StatusActions, stacked ? 2 : 1);
+        }
         if (Narrow != _wasNarrow)
         {
             _wasNarrow = Narrow;
@@ -119,13 +126,7 @@ public partial class MainWindow
         ConfirmLabel.Visibility = VisibleIf(row >= 558);
         FolderText.MaxWidth = Math.Clamp(folderRoom, 0, 240);
         FolderText.Visibility = VisibleIf(folderRoom >= 40);
-        double room = RootGrid.ActualWidth - 250 - (SubagentsOpenButton?.Visibility == Visibility.Visible ? 140 : 0)
-            - (ExtraTasksButton?.Visibility == Visibility.Visible ? 140 : 0);
-        if (IsShown(GitBranchButton))
-        {
-            GitBranchText.MaxWidth = Math.Clamp(room - 110, 46, 122);
-            room -= GitBranchText.MaxWidth + 49;
-        }
+        double room = RootGrid.ActualWidth - 250 - (SubagentsOpenButton?.Visibility == Visibility.Visible ? 140 : 0);
         ChatTitleText.MaxWidth = Math.Max(0, room);
         ChatTitleText.Visibility = VisibleIf(room >= 60);
     }

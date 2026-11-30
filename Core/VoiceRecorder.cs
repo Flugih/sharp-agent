@@ -15,13 +15,14 @@ public sealed class VoiceRecorder
     const int BytesPerSecond = SampleRate * 2, MaxBytes = MaxMinutes * 60 * BytesPerSecond;
     internal const int WavHeaderBytes = 44;
     const int BufferBytes = BytesPerSecond / 20, BufferCount = 8;
-    const int WaveMapper = -1, CallbackEvent = 0x50000, HeaderDone = 0x1, HeaderInQueue = 0x10;
+    internal const int WaveMapper = -1, CallbackEvent = 0x50000, HeaderDone = 0x1;
+    const int HeaderInQueue = 0x10;
     const int BadDeviceId = 2, Allocated = 4, NoDriver = 6;
     const int SilenceFloor = 64;
     const double LevelRange = 50;
 
     [StructLayout(LayoutKind.Sequential)]
-    struct WaveHeader
+    internal struct WaveHeader
     {
         public IntPtr Data;
         public int BufferLength;
@@ -34,7 +35,7 @@ public sealed class VoiceRecorder
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 2)]
-    struct WaveFormat
+    internal struct WaveFormat
     {
         public short FormatTag;
         public short Channels;
@@ -53,8 +54,8 @@ public sealed class VoiceRecorder
     [DllImport("winmm.dll")] static extern int waveInReset(nint device);
     [DllImport("winmm.dll")] static extern int waveInClose(nint device);
 
-    static readonly int HeaderSize = Marshal.SizeOf<WaveHeader>();
-    static readonly int FlagsOffset = (int)Marshal.OffsetOf<WaveHeader>(nameof(WaveHeader.Flags));
+    internal static readonly int HeaderSize = Marshal.SizeOf<WaveHeader>();
+    internal static readonly int FlagsOffset = (int)Marshal.OffsetOf<WaveHeader>(nameof(WaveHeader.Flags));
     static readonly int RecordedOffset = (int)Marshal.OffsetOf<WaveHeader>(nameof(WaveHeader.BytesRecorded));
     readonly AutoResetEvent _signal = new(false);
     readonly nint[] _headers = new nint[BufferCount];

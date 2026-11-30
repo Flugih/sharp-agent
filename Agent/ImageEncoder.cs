@@ -18,14 +18,23 @@ public static class ImageEncoder
         {
             var info = new FileInfo(path);
             if (!info.Exists || info.Length == 0 || info.Length > MaxSourceBytes) return null;
-            var bytes = File.ReadAllBytes(path);
-            var frame = Decode(bytes);
-            return PassThroughTypes.TryGetValue(Path.GetExtension(path), out var mime) && bytes.Length <= MaxPassThroughBytes &&
+            return ToDataUrl(File.ReadAllBytes(path), Path.GetExtension(path), requireBitmap: false);
+        }
+        catch { return null; }
+    }
+
+    internal static string? ToDataUrl(byte[] bytes, string extension, bool requireBitmap = true)
+    {
+        var frame = Decode(bytes);
+        if (requireBitmap && frame == null) return null;
+        try
+        {
+            return PassThroughTypes.TryGetValue(extension, out var mime) && bytes.Length <= MaxPassThroughBytes &&
                    (frame == null || Math.Max(frame.PixelWidth, frame.PixelHeight) <= MaxSide && Orientation(frame) == 1)
                 ? DataUrl(mime, bytes)
                 : frame == null ? null : Reencode(frame);
         }
-        catch { return null; }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or ArgumentException or IOException) { return null; }
     }
 
     static BitmapFrame? Decode(byte[] bytes)

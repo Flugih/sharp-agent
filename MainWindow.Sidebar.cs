@@ -12,7 +12,6 @@ public partial class MainWindow
     int _nextChatFile;
     bool _overlayOpen, _renderPending, _loadingChats;
     Grid? _renaming;
-    Button? _flyoutOwner;
     double _sidebarDragOffset;
     double? _sidebarWidthBeforeDrag;
 
@@ -29,7 +28,7 @@ public partial class MainWindow
         ChatListScroll.Visibility = SidebarResize.Visibility = VisibleIf(expanded);
         DockPanel.SetDock(SearchButton, expanded ? Dock.Right : Dock.Bottom);
         // Labels hide without leaving the layout, so the icons of the rail stay exactly where they were.
-        foreach (var label in new UIElement[] { NewChatLabel, TrashLabel, TrashCount, BalanceText, SettingsLabel, MoreLabel })
+        foreach (var label in new UIElement[] { NewChatLabel, SettingsLabel, MoreLabel })
             label.Visibility = expanded ? Visibility.Visible : Visibility.Hidden;
         SetHint(SidebarToggle, expanded ? Tr("Скрыть список чатов (Ctrl+H)", "Hide chat list (Ctrl+H)") : Tr("Показать список чатов (Ctrl+H)", "Show chat list (Ctrl+H)"));
         UpdateLayoutWidths();
@@ -113,34 +112,6 @@ public partial class MainWindow
         if (!_overlayOpen) return;
         _overlayOpen = false;
         ApplySidebar();
-    }
-
-    bool FlyoutShows(ContentControl card) => IsShown(FlyoutLayer) && IsShown(card);
-
-    void ShowFlyout(ContentControl card, Button owner)
-    {
-        var origin = owner.TranslatePoint(new(), RootGrid);
-        card.Margin = new(origin.X, 8, 8, RootGrid.ActualHeight - origin.Y + 4);
-        TrashCard.Visibility = VisibleIf(card == TrashCard);
-        UsageCard.Visibility = VisibleIf(card == UsageCard);
-        _flyoutOwner = owner;
-        FlyoutLayer.Visibility = Visibility.Visible;
-        if (InputManager.Current.MostRecentInputDevice is KeyboardDevice)
-            Dispatcher.InvokeAsync(() => card.MoveFocus(new(FocusNavigationDirection.First)), DispatcherPriority.Input);
-    }
-
-    void CloseFlyout()
-    {
-        if (!IsShown(FlyoutLayer)) return;
-        bool hadFocus = FlyoutLayer.IsKeyboardFocusWithin;
-        FlyoutLayer.Visibility = Visibility.Collapsed;
-        if (hadFocus) _flyoutOwner?.Focus();
-        _flyoutOwner = null;
-    }
-
-    void FlyoutLayer_MouseDown(object s, MouseButtonEventArgs e)
-    {
-        if (ReferenceEquals(e.OriginalSource, FlyoutLayer)) CloseFlyout();
     }
 
     void FocusChatList()
@@ -333,7 +304,7 @@ public partial class MainWindow
             content = new DockPanel { Children = { indicator, title } };
         }
         var row = new Grid { Tag = chat };
-        var delete = FileActions.Item(Tr("Удалить в корзину", "Move to Trash"), Glyphs.Delete, () => DeleteChat(chat), "Delete");
+        var delete = FileActions.Item(Tr("Удалить навсегда", "Delete permanently"), Glyphs.Delete, () => _ = DeleteChatAsync(chat), "Delete");
         delete.Tag = "danger";
         var menu = new ContextMenu { Items = { FileActions.Item(Tr("Переименовать", "Rename"), Glyphs.Rename, () => BeginRename(chat, row), "F2"), delete } };
         var open = new Button
@@ -372,7 +343,7 @@ public partial class MainWindow
     {
         if (e.OriginalSource is not Button { Parent: Grid { Tag: ChatSummary chat } row }) return;
         if (e.Key == Key.F2) BeginRename(chat, row);
-        else if (e.Key == Key.Delete) DeleteChat(chat);
+        else if (e.Key == Key.Delete && !e.IsRepeat) _ = DeleteChatAsync(chat);
         else return;
         e.Handled = true;
     }
@@ -429,17 +400,15 @@ public partial class MainWindow
         InputBox.Focus();
     }
 
-    void DeleteChat(ChatSummary chat)
+    Task DeleteChatAsync(ChatSummary chat) => RunChatOperationAsync(async () =>
     {
-        if (WaitForChatFile(ChatFileBusy)) return;
-        bool current = IsCurrent(chat.Path);
         if (RunningChat(chat.Path) != null)
         {
             ShowToast(Tr("Агент работает в этом чате. Откройте чат и остановите задачу перед удалением.", "The agent is running in this chat. Open it and stop the task before deleting the chat."), ToastKind.Warning);
             return;
         }
-        string? trashed = null;
-        try { if (File.Exists(chat.Path)) trashed = _agent.Store.MoveToTrash(chat.Path); }
+        var store = _agent.Store;
+        try { await Task.Run(() => store.DeleteForever(chat.Path)); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             ShowToast(Tr("Не удалось удалить чат: ", "Could not delete chat: ") + ex.Message, ToastKind.Error);
@@ -448,16 +417,15 @@ public partial class MainWindow
         _chats.RemoveAll(c => PathHelper.SamePath(c.Path, chat.Path));
         _chatErrors.Remove(chat.Path);
         _chatDrafts.Remove(chat.Path);
-        if (current)
+        if (IsCurrent(chat.Path))
         {
             ComposerDraft = "";
             ClearPendingAttachments();
             SelectChat(CreateAgent());
         }
         else RenderChatList();
-        UpdateTrashCount();
-        if (trashed != null) ShowToast(Tr("Чат перемещён в корзину", "Chat moved to Trash"), ToastKind.Info, Tr("Вернуть", "Restore"), () => RestoreChat(trashed));
-    }
+        ShowToast(Tr("Чат удалён", "Chat deleted"), ToastKind.Success);
+    });
 
     void BeginRename(ChatSummary chat, Grid row)
     {

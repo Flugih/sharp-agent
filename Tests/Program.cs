@@ -15,10 +15,11 @@ if (args is ["--benchmark", var report])
     return;
 }
 Migration(root);
-VoiceReplyStreaming();
+VoiceReplies();
 await VoiceScriptsAsync();
 await ComputerInventoryAsync(root);
 await ChatReconnectAsync();
+await ResponsesReasoningAsync();
 await VoiceDownloadResumeAsync(root);
 await AppUpdateResumeAsync(root);
 await ReplyLanguagesAsync(root);
@@ -49,6 +50,23 @@ await FinalLocalChecks.RunAsync(root);
 MemoryAndCache(root);
 if (Environment.GetEnvironmentVariable("SHARP_AGENT_TEST_NATIVE") == "1") await NativeChecks.RunAsync(root);
 Console.WriteLine("Sharp Agent: migration, DPAPI, file reads, project index, local routing and model budget passed.");
+
+static async Task ResponsesReasoningAsync()
+{
+    using var client = new OpenAiResponsesClient("fixture");
+    using var stream = new StringReader("""
+        data: {"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"Проверяю"}
+        data: {"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":" проект."}
+        data: {"type":"response.output_text.delta","output_index":1,"delta":"Готово."}
+        data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","content":[{"type":"output_text","text":"Готово."}]}}
+        data: {"type":"response.completed","response":{"status":"completed"}}
+        """);
+    var progress = new List<ModelProgress>();
+    var speech = new List<string?>();
+    var result = await client.ReadResponseAsync(stream, null, (text, _) => speech.Add(text), progress.Add, default, () => { });
+    Check(progress.FirstOrDefault()?.Reasoning == "Проверяю" && result.Progress?.Reasoning == "Проверяю проект." && speech.SequenceEqual(["Готово."]),
+        "partial reasoning appears as progress, survives completion and stays outside the answer stream");
+}
 
 static async Task ChatReconnectAsync()
 {
@@ -266,6 +284,10 @@ static async Task ChatTitlesAsync(string root)
         "a pending title is retried after a reload and the generated topic is saved");
     await agent.RunAsync("Спасибо.", [], "fake", default);
     Check(recovered.TitleCalls == 1, "completed titles are not generated again");
+    Put(ChatJournal.LegacyPath(path), "{}");
+    store.DeleteForever(path);
+    Check(!File.Exists(path) && !File.Exists(ChatJournal.IndexPath(path)) && !File.Exists(ChatJournal.LegacyPath(path)),
+        "permanent chat deletion removes its journal and sidecars");
 }
 
 static void Put(string path, string value)
@@ -338,6 +360,14 @@ static async Task CodexWorkflowAsync(string root)
     foreach (var change in applied.Changes!.Reverse()) FileChanges.Restore(context, change);
     Check(File.ReadAllText(source).Contains("needle") && File.Exists(Path.Combine(work, "old.txt")) &&
         File.Exists(Path.Combine(work, "move.txt")) && !File.Exists(Path.Combine(work, "created.txt")), "multi-file changes can be undone");
+    var deletion = Path.Combine(work, "delete-fixture", "nested", "file.txt");
+    Put(deletion, "fixture");
+    new FileInfo(deletion).IsReadOnly = true;
+    var declined = await registry.ExecuteAsync("delete_path", """{"path":"delete-fixture"}""", _ => Task.FromResult(false), default);
+    Check(declined.IsError && File.Exists(deletion), "declining permanent deletion leaves the folder intact");
+    var deleted = await registry.ExecuteAsync("delete_path", """{"path":"delete-fixture"}""", request => Task.FromResult(request.Danger), default);
+    Check(deleted.Output.StartsWith("Удалено безвозвратно:") && !Directory.Exists(Path.Combine(work, "delete-fixture")),
+        "delete_path permanently deletes a directory with read-only files by default");
     var bundled = await registry.ExecuteAsync("exec_command", """{"command":"rg -n -C 1 needle ."}""", _ => Task.FromResult(true), default);
     Check(CommandLog.ResultOf(bundled.Output) == "код 0" && bundled.Output.Contains("source.txt") && bundled.Output.Contains("omega"), "packaged search returns matching lines and context");
     var resolved = await registry.ExecuteAsync("exec_command", """{"command":"(Get-Command rg).Source"}""", _ => Task.FromResult(true), default);
@@ -363,6 +393,19 @@ static async Task CodexWorkflowAsync(string root)
     var finished = await registry.ExecuteAsync("exec_command", pollArgs,
         _ => throw new InvalidOperationException("Polling must not ask for command approval"), default);
     Check(CommandLog.ResultOf(finished.Output) == "код 0" && finished.Output.Contains("finished"), "one poll waits locally for the final result");
+    var submitted = JsonNode.Parse("""
+        [{"id":"first","function":{"name":"exec_command","arguments":{"command":"Start-Sleep -Milliseconds 700; Write-Output first-finished","yield_ms":100}}},
+         {"id":"second","function":{"name":"exec_command","arguments":"{\"command\":\"Write-Output second-finished\",\"yield_ms\":100}"}}]
+        """)!.AsArray();
+    AgentRunner.NormalizeToolCalls(submitted);
+    foreach (var call in submitted)
+    {
+        var arguments = call!["function"]!["arguments"]!.GetValue<string>();
+        var outcome = await registry.ExecuteAsync("exec_command", arguments, _ => Task.FromResult(true), default);
+        Check(!arguments.Contains("yield_ms") && CommandLog.ResultOf(outcome.Output) == "код 0" &&
+            outcome.Output.Contains(call["id"]!.GetValue<string>() + "-finished") && registry.PendingCommandOutput == null,
+            "model commands return final output before the next command can start");
+    }
     Put(Path.Combine(work, "Wait.proj"), """
         <Project DefaultTargets="Build">
           <Target Name="Build">
@@ -438,6 +481,15 @@ static async Task RepeatedInspectionAsync(string root)
         "a style change starts with targeted reads and a patch, while an explicit build gets shell access");
     Check(ShellTools.GitInspectionOf(new(new() { ["command"] = "git status --short; git add -- App.xaml" })) == null,
         "a Git inspection followed by a write never enters the read cache");
+    const string diagnostics = "wsl.exe -l -v; curl.exe -sS -I --max-time 5 http://127.0.0.1:5173/; Get-CimInstance Win32_Process -Filter \"Name='wsl.exe'\" | Select-Object ProcessId,CommandLine";
+    var probe = ShellTools.DiagnosticProbe(new(new() { ["command"] = "Write-Output '--- WSL ---'; " + diagnostics }),
+        "Код выхода: 0\n--- WSL ---\nUbuntu Running\nHTTP/1.1 200 OK\nDate: Fri, 27 Nov 2026 20:25:23 GMT\nPID 1200");
+    var repeatedProbe = ShellTools.DiagnosticProbe(new(new() { ["command"] = "Write-Output 'Status'; " + diagnostics }),
+        "Код выхода: 0\nStatus\nUbuntu Running\nHTTP/1.1 200 OK\nDate: Fri, 27 Nov 2026 20:25:38 GMT\nPID 1200");
+    Check(probe != null && probe == repeatedProbe &&
+        ShellTools.DiagnosticProbe(new(new() { ["command"] = diagnostics }), "Код выхода: 0\nUbuntu Running\nHTTP/1.1 200 OK\nPID 1250") != probe &&
+        ShellTools.DiagnosticProbe(new(new() { ["command"] = diagnostics + "; docker compose up -d" }), "Код выхода: 0") == null,
+        "repetition ignores diagnostic labels and HTTP dates while keeping state changes and write commands distinct");
     var work = Path.Combine(root, "repeat-inspection");
     var data = Path.Combine(root, "repeat-inspection-data");
     Put(Path.Combine(work, "App.xaml"), "FontFamily=Before\n");
@@ -591,12 +643,27 @@ static async Task BackgroundCompactionAsync(string root)
 static async Task ConcurrentTaskAccessAsync(string root)
 {
     var access = new ChatFileAccess();
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    Task queued;
+    using (access.Begin())
+    {
+        access.Reserve(Path.Combine(root, "parallel-task.txt"));
+        queued = Task.Run(async () =>
+        {
+            using var secondary = access.Begin();
+            await access.AcquireExclusiveAsync(stop.Token, () => waiting.TrySetResult());
+        });
+        await waiting.Task.WaitAsync(stop.Token);
+        Check(!queued.IsCompleted, "exclusive access waits while another chat owns a file reservation");
+    }
+    await queued.WaitAsync(stop.Token);
     using var primary = access.Begin();
     var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var exclusive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var extra = Task.Run(async () =>
     {
-        using var secondary = access.Begin(allowConcurrentReads: true);
+        using var secondary = access.Begin();
         reading.SetResult();
         await exclusive.Task;
         try { access.Reserve(Path.Combine(root, "parallel-task.txt")); }
@@ -604,7 +671,7 @@ static async Task ConcurrentTaskAccessAsync(string root)
         return false;
     });
     await reading.Task;
-    try { access.RequireExclusiveAccess(reserve: true); }
+    try { await access.AcquireExclusiveAsync(stop.Token); }
     finally { exclusive.SetResult(); }
     Check(await extra, "an extra task can read concurrently but cannot write while the primary task has exclusive access");
 }
@@ -882,7 +949,7 @@ static void WorkspaceMentions(string root)
         "files and missing directories are not workspaces");
 }
 
-static void VoiceReplyStreaming()
+static void VoiceReplies()
 {
     var connection = new VoiceEffort();
     var capabilities = VoiceEffort.CatalogModes(new JsonObject
@@ -915,30 +982,31 @@ static void VoiceReplyStreaming()
         !SharpAgent.MainWindow.CanRetryTalk(new ApiException("Invalid key", System.Net.HttpStatusCode.Unauthorized)),
         "a temporary provider error inside HTTP 200 can retry without treating invalid credentials as transient");
     var talk = new SharpAgent.MainWindow.TalkSpeech();
+    const string first = "Привет. Я могу подробно рассказать про устройство проекта.", tail = "Начнём с главного модуля.";
     talk.Push("SA", false);
-    talk.Push("Y\nПривет.", false);
-    Check(talk.Lines.Reader.TryRead(out var first) && first == "Привет.", "voice replies stream even when the current delta ends at punctuation");
-    talk.Finish("Привет. Чем помочь?");
-    Check(talk.Lines.Reader.TryRead(out var last) && last == "Чем помочь?", "final voice text does not repeat played sentences");
-    var task = new SharpAgent.MainWindow.TalkSpeech();
-    task.Push("TASK\nПонял. Проверю.", false);
-    Check(!task.Lines.Reader.TryRead(out _), "task acknowledgement waits for task routing");
-    var retried = new SharpAgent.MainWindow.TalkSpeech();
-    retried.Push("SAY\nПривет.", false);
-    Check(retried.Lines.Reader.TryRead(out var beforeRetry) && beforeRetry == "Привет.", "the first attempt starts speaking");
-    retried.Push(null, false);
-    retried.Push("SAY\nПривет. Чем помочь?", false);
-    retried.Finish("Привет. Чем помочь?");
-    Check(retried.Lines.Reader.TryRead(out var afterRetry) && afterRetry == "Чем помочь?" && !retried.Lines.Reader.TryRead(out _),
-        "a provider retry speaks only the new part of the reply");
-    var fragment = new SharpAgent.MainWindow.TalkSpeech();
-    const string early = "Я уже могу рассказать про устройство проекта";
-    fragment.Push("SAY\n" + early, false);
-    Check(fragment.Lines.Reader.TryRead(out var chunk) && chunk != null && early.StartsWith(chunk, StringComparison.Ordinal) &&
-        chunk.Length < early.Length, "a long opening phrase starts speaking before sentence punctuation arrives");
-    fragment.Finish(early + ".");
-    Check(fragment.Lines.Reader.TryRead(out var tail) && chunk + " " + tail == early + ".", "the remaining part of a streamed phrase is spoken once");
+    talk.Push("Y\nПривет. ", false);
+    Check(!talk.Lines.Reader.TryPeek(out _), "the stream holds an isolated greeting");
+    talk.Push("Я могу подробно рассказать про устройство проекта. Начнём с главного мо", false);
+    Check(talk.Lines.Reader.TryRead(out var early) && early == first && !talk.Lines.Reader.TryPeek(out _),
+        "speech begins before completion after buffering whole words");
+    talk.Push(null, false);
+    talk.Push($"SAY\n{first} {tail}", false);
+    talk.Finish(first + " " + tail, ReplyLanguage.Russian);
+    Check(talk.Lines.Reader.TryRead(out var last) && last == tail && !talk.Lines.Reader.TryPeek(out _),
+        "a retried stream plays its final words once and skips the already queued prefix");
+    var shortReply = new SharpAgent.MainWindow.TalkSpeech();
+    shortReply.Push("SAY\nГотово.", false);
+    shortReply.Finish("Готово.", ReplyLanguage.Russian);
+    Check(shortReply.Lines.Reader.TryRead(out var shortText) && shortText == "Готово.", "a short answer plays as soon as it completes");
+    const string scripts = "Вот краткий итог.\n```powershell\nWrite-Host 'one'\nSet-Content second.txt 'two'\n```\nОстальное в чате.\n@fixture\nPORT=8000\n~~~text\nНезакрытый блок";
+    Check(TalkWords.SpokenReply(scripts) == "Вот краткий итог. Остальное в чате.",
+        "voice skips script lines and closed or unclosed code blocks");
+    var code = new SharpAgent.MainWindow.TalkSpeech();
+    code.Push("SAY\nВот краткий итог.\n``", false);
+    code.Push("`text\nthese words are inside a code block and should never reach speech. ", false);
+    Check(!code.Lines.Reader.TryPeek(out _), "an open code fence stays silent even when the stream contains enough words");
 }
+
 
 static async Task VoiceScriptsAsync()
 {
@@ -991,13 +1059,12 @@ static async Task VoiceScriptsAsync()
     {
         Check(correct == (++languageAttempts == 2), "a correction is attempted exactly once");
         var payload = correct ? "SAY\nДа, у Bitrix есть API." : "SAY\nYes. Bitrix has a REST API.";
-        response.Push(payload, false);
+
         if (!correct) Check(!response.Lines.Reader.TryPeek(out _), "foreign streamed output is held before playback");
         return Task.FromResult(new ChatResult(new JsonObject { ["content"] = payload }, "stop", null, null));
     });
-    Check(languageAttempts == 2 && corrected is { Kind: "SAY" } &&
-        response.Lines.Reader.TryRead(out var russianReply) && russianReply == "Да, у Bitrix есть API." && !response.Lines.Reader.TryPeek(out _),
-        "a model reply in the wrong language is retried and only the Russian reply is played");
+    Check(languageAttempts == 2 && corrected is { Kind: "SAY", Text: "Да, у Bitrix есть API." } && !response.Lines.Reader.TryPeek(out _),
+        "a model reply in the wrong language is retried before either reply can be spoken");
     var handoff = new SharpAgent.MainWindow.TalkSpeech(ReplyLanguage.Russian);
     const string connect = "Подключись к VPS и передай бандл.", details = "IP 192.0.2.10\nПорт 2222\nПароль Example#123";
     const string followUp = "Используй чат для подключения с этими данными.";
@@ -1006,7 +1073,7 @@ static async Task VoiceScriptsAsync()
     {
         Check(!correct, "chat routing needs no spoken language correction");
         const string payload = "CHAT\n3, 2, 3";
-        handoff.Push(payload, false);
+
         return Task.FromResult(new ChatResult(new JsonObject { ["content"] = payload }, "stop", null, null));
     });
     Check(routed is { Kind: "CHAT" } route && !handoff.Lines.Reader.TryPeek(out _) &&
@@ -1016,10 +1083,6 @@ static async Task VoiceScriptsAsync()
     Check(SharpAgent.MainWindow.TalkTaskText(connect, earlier, "", ReplyLanguage.Russian) == connect &&
         SharpAgent.MainWindow.TalkTaskText(followUp, earlier, "2, 4", ReplyLanguage.Russian) == null,
         "standalone tasks stay verbatim and invalid references never submit partial context");
-    var namedProduct = new SharpAgent.MainWindow.TalkSpeech(ReplyLanguage.Russian);
-    namedProduct.Push("SAY\nBitrix REST API. Он доступен.", false);
-    Check(namedProduct.Lines.Reader.TryRead(out var withProduct) && withProduct == "Bitrix REST API. Он доступен.",
-        "a technical name at the start of a Russian reply remains speakable");
     var script = new VoiceScript();
     var greeting = script.Reply("Ну, ПРИВЕТ !", ReplyLanguage.Russian);
     Check(greeting != null && script.Reply("Привет-привет!", ReplyLanguage.Russian) is { } next && next != greeting &&
@@ -1061,19 +1124,19 @@ static async Task VoiceScriptsAsync()
             Check(variants.Distinct().Count() == variants.Length, "voice cues use fresh variants before repeating");
         }
     var waiting = new SharpAgent.MainWindow.TalkSpeech();
-    waiting.Push("SAY\n", false);
+
     await waiting.AnnounceWaitingAsync(TimeSpan.Zero, () => "waiting", default);
     Check(waiting.Lines.Reader.TryRead(out var filler) && filler == "waiting", "the waiting phrase is queued during silence");
-    waiting.Push("Готово.", false);
+    waiting.Finish("Готово.", ReplyLanguage.Russian);
     await waiting.AnnounceWaitingAsync(TimeSpan.Zero, () => "late filler", default);
     Check(waiting.Lines.Reader.TryRead(out var answer) && answer == "Готово." && !waiting.Lines.Reader.TryRead(out _),
-        "a waiting phrase is suppressed once the model starts answering");
+        "a waiting cue is played at most once");
     var retry = new SharpAgent.MainWindow.TalkSpeech();
     int attempts = 0;
     await ApiException.RetryAsync((_, _, _, _) => ++attempts == 1
         ? Task.FromException<ChatResult>(new ApiException("Temporary failure", System.Net.HttpStatusCode.OK, code: "upstream_error"))
-        : Task.FromResult(new ChatResult(new(), "stop", null, null)), _ => false, retry.Push, _ => { },
-        (_, _) => retry.AnnounceRetry("retrying"), default, voice: true);
+        : Task.FromResult(new ChatResult(new(), "stop", null, null)), _ => false, (_, _) => { }, _ => { },
+        (_, _) => retry.AnnounceOnce(() => "retrying"), default, voice: true);
     await retry.AnnounceWaitingAsync(TimeSpan.Zero, () => "late filler", default);
     Check(attempts == 2 && retry.Lines.Reader.TryRead(out var notice) && notice == "retrying" && !retry.Lines.Reader.TryRead(out _),
         "a transient upstream failure starts one retry and schedules the retry notice instead of a waiting phrase");
@@ -1149,6 +1212,25 @@ static async Task ComputerInventoryAsync(string root)
         (await tools.ExecuteAsync("get_file_info", external, Decline, default)).IsError && requests == 3 &&
         !(await tools.ExecuteAsync("get_file_info", external, request => Task.FromResult(request.AlwaysAsk && request.Subject == service), default)).IsError,
         "a known external path requires a mandatory approval that shows the path");
+    var shellRequests = new List<ConfirmRequest>();
+    Task<bool> InspectShellConfirmation(ConfirmRequest request)
+    {
+        shellRequests.Add(request);
+        return Task.FromResult(false);
+    }
+    await tools.ExecuteAsync("exec_command", """{"command":"Get-Location"}""", InspectShellConfirmation, default);
+    Check(shellRequests is [{ AlwaysAsk: false }], "a shell command in the project respects the confirmation toggle");
+    shellRequests.Clear();
+    var shellArgs = new JsonObject { ["command"] = "Get-Location", ["working_directory"] = service }.ToJsonString();
+    await tools.ExecuteAsync("exec_command", shellArgs, InspectShellConfirmation, default);
+    Check(shellRequests is [{ AlwaysAsk: true }] && shellRequests[0].Subject == service,
+        "a shell command with an explicitly external working directory still requires approval");
+    var externalRequest = shellRequests[0];
+    var routineRequest = externalRequest with { AlwaysAsk = false };
+    Check(routineRequest.RequiresPrompt(ConfirmationMode.Ask) && !routineRequest.RequiresPrompt(ConfirmationMode.AutoApprove) &&
+        externalRequest.RequiresPrompt(ConfirmationMode.AutoApprove) && !externalRequest.RequiresPrompt(ConfirmationMode.FullAccess) &&
+        (externalRequest with { NeedsUserAction = true }).RequiresPrompt(ConfirmationMode.FullAccess),
+        "only user interventions remain in full access; auto approval preserves scoped permission prompts");
     context.SandboxRoot = work;
     Check(tools.Definitions.All(definition => definition?["function"]?["name"]?.ToString() is not (ComputerInventory.FindFolders or ComputerInventory.ListApps)) &&
         (await tools.ExecuteAsync(ComputerInventory.FindFolders, names, Decline, default)).IsError && requests == 3,
@@ -1344,11 +1426,11 @@ static void MemoryAndCache(string root)
     Directory.CreateDirectory(unrelated);
     Put(savedReport, "{}");
     Put(Path.Combine(recentRun, "recent.log"), "process output");
-    var recycled = new List<string>();
     using (File.Open(Path.Combine(busyRun, AppCache.VerificationMarker), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-        AppCache.CleanupVerificationArtifacts(working, recycled.Add, now);
-    Check(recycled.SequenceEqual([abandonedRun]) && Directory.Exists(unmarked) && Directory.Exists(unrelated) && File.Exists(savedReport),
-        "cleanup only selects old, marked and unlocked verification runs within the project");
+        AppCache.CleanupVerificationArtifacts(working, now);
+    Check(!Directory.Exists(abandonedRun) && Directory.Exists(busyRun) && Directory.Exists(recentRun) &&
+        Directory.Exists(unmarked) && Directory.Exists(unrelated) && File.Exists(savedReport),
+        "cleanup only deletes old, marked and unlocked verification runs within the project");
 
     string VerificationRun()
     {

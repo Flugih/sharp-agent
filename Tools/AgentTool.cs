@@ -4,8 +4,15 @@ namespace SharpAgent.Tools;
 
 public sealed class ToolException(string message) : Exception(message);
 
+internal enum ConfirmationMode { Ask, AutoApprove, FullAccess }
+
 public sealed record ConfirmRequest(string Title, string Subject, string Action, bool Danger = false, string? Note = null, bool AlwaysAsk = false,
-    string? Revision = null, string? CancelAction = null);
+    string? Revision = null, string? CancelAction = null)
+{
+    internal bool NeedsUserAction { get; init; }
+    internal bool RequiresPrompt(ConfirmationMode mode) => NeedsUserAction || mode == ConfirmationMode.Ask ||
+        mode == ConfirmationMode.AutoApprove && AlwaysAsk;
+}
 
 public sealed class ToolContext
 {
@@ -118,6 +125,7 @@ public sealed class AgentTool
 
 public sealed class ToolArgs(JsonObject obj)
 {
+    internal IReadOnlyList<ToolImage> Images { get; set; } = [];
     internal bool BrowserAllowed { get; init; }
     internal (SemaphoreSlim Gate, Func<string, Task<bool>> Prompt)? RetryBusyDocument { get; init; }
     internal async Task<T> WithDocumentRetryAsync<T>(Func<Task<T>> operation, CancellationToken ct)
@@ -162,6 +170,11 @@ public sealed class ToolArgs(JsonObject obj)
         : v.TryGetValue<int>(out var i) ? i
         : v.TryGetValue<double>(out var d) ? (int)d
         : v.TryGetValue<string>(out var s) && int.TryParse(s, out i) ? i : defaultValue;
+}
+
+internal sealed record ToolImage(string Caption, string DataUrl)
+{
+    internal const int RequestLimit = 4;
 }
 
 public sealed record Prop(string Name, string Type, string Description, bool Required = false, string[]? Enum = null);

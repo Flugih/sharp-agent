@@ -17,8 +17,10 @@ public partial class MainWindow
         public FrameworkElement? Subject;
         public RevealPanel? Details;
         public FileDiff? Diff;
-        public ProgressSection? EditGroup;
+        public ProgressSection? Group;
     }
+
+    readonly record struct ToolSubject(string? Text, string? File = null);
 
     sealed record ProducedFile(string Path, FileDiff? Diff, bool Created, FileChange? Change, bool Undone, bool Chained = false, int Steps = 1);
 
@@ -64,12 +66,14 @@ public partial class MainWindow
         _autoScroll = true;
         ClosePreview();
         ResetHistoryPages();
+        if (_chatView.LastAnswer != null) WarmReadAloud();
         RestoreRunningChat();
         SetTaskbar(TaskbarItemProgressState.None);
         SetRunning(_cts != null);
         PlaceQuestion();
         if (_cts == null && _agent.ChatPath is { } path && _chatErrors.TryGetValue(path, out var error)) AddError(error.Message, error.Fix);
         UpdateChatMode();
+        UpdateExtraTasksButton();
         UpdateContextBanner();
         SyncChat(_agent, touched: false);
         SyncCompactChat();
@@ -112,7 +116,7 @@ public partial class MainWindow
                 new System.Windows.Documents.Paragraph(new System.Windows.Documents.Run(text)) { Margin = new(0) })
             {
                 FontFamily = Theme.Ui, FontSize = 14 + ChatTextSize.Extra, PagePadding = new(0), LineHeight = 23 + ChatTextSize.Extra,
-                LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+                LineStackingStrategy = LineStackingStrategy.MaxHeight,
             }.Paint(System.Windows.Documents.FlowDocument.ForegroundProperty, "UserBubbleText"), Tr("Сообщение пользователя", "User message"));
             var menu = new ContextMenu();
             menu.Items.Add(FileActions.Item(Tr("Копировать", "Copy"), Glyphs.Copy,
@@ -121,8 +125,7 @@ public partial class MainWindow
             body.ContextMenu = menu;
             var bubble = new Border
             {
-                // A fixed-height FlowDocument line puts the glyphs below its center.
-                CornerRadius = new(18), Padding = new(16, 4, 16, 12), HorizontalAlignment = HorizontalAlignment.Right,
+                CornerRadius = new(18), Padding = new(16, 8, 16, 8), HorizontalAlignment = HorizontalAlignment.Right,
                 MaxWidth = Math.Min(515, Math.Ceiling(measure.DesiredSize.Width) + 34), Child = body,
             };
             bubble.SetResourceReference(BackgroundProperty, "UserBubble");
@@ -416,7 +419,18 @@ public partial class MainWindow
     void OnToolCallStarted(ToolCallEvent e)
     {
         FlushModelProgress();
-        var status = e.Name switch
+        if (ToolStatus(e) is { } status)
+        {
+            _chatView.ActiveTools[e.Id] = status;
+            UpdateWorkStatus();
+        }
+        if (e.Name == "update_plan") _chatView.PendingPlan = e;
+        else AddToolRow(e.Id, e.Name, e.ArgumentsJson);
+    }
+
+    static string? ToolStatus(ToolCallEvent e)
+    {
+        return e.Name switch
         {
             "enable_tools" => Tr("Подключение инструментов…", "Enabling tools…"),
             PatchTool.Name => Tr("Применяю патч…", "Applying patch…"),
@@ -446,13 +460,6 @@ public partial class MainWindow
             ComputerTools.AppName => Tr("Проверка приложения…", "Checking application…"),
             _ => null,
         };
-        if (status != null)
-        {
-            _chatView.ActiveTools[e.Id] = status;
-            UpdateWorkStatus();
-        }
-        if (e.Name == "update_plan") _chatView.PendingPlan = e;
-        else AddToolRow(e.Id, e.Name, e.ArgumentsJson);
     }
 
     void OnToolCallFinished(ToolResultEvent e, long finishedAt)
@@ -511,6 +518,7 @@ public partial class MainWindow
             "use_plugin" => Tr("Открываю плагин ", "Opening plugin ") + Get("name"),
             "generate_image" => Tr("Рисую изображение", "Generating an image"),
             "get_system_info" => Tr("Смотрю сведения о системе", "Checking system information"),
+            HardwarePorts.Name => Tr("Смотрю аппаратные порты", "Checking hardware ports"),
             "read_log" => Tr("Читаю журнал команды", "Reading the command log"),
             "ask_user" => Tr("Ожидаю ответа на уточнение", "Waiting for clarification"),
             "delegate_tasks" => Tr("Субагенты выполняют поручения", "Subagents are working"),
@@ -574,6 +582,7 @@ public partial class MainWindow
         "search_text" => (Glyphs.Search, Tr("Поиск текста", "Text search")),
         ComputerInventory.FindFolders => (Glyphs.Search, Tr("Поиск папок на компьютере", "Search folders on the computer")),
         ComputerInventory.ListApps => (Glyphs.View, Tr("Список приложений Windows", "Windows application list")),
+        HardwarePorts.Name => (Glyphs.View, Tr("Аппаратные порты", "Hardware ports")),
         "exec_command" => (Glyphs.Terminal, Tr("Команда", "Command")),
         PatchTool.Name => (Glyphs.Edit, Tr("Патч файлов", "File patch")),
         "read_log" => (Glyphs.Terminal, Tr("Журнал команды", "Command log")),
@@ -590,13 +599,10 @@ public partial class MainWindow
         _ => (Glyphs.Tool, Tr("Действие агента", "Agent action")),
     };
 
-    ProgressSection? AddFileEditProgress(string name, string? path, UIElement item)
+    ProgressSection? AddToolRowProgress(string name, string? path, UIElement item)
     {
         if (name is not ("write_file" or "edit_file") || path == null)
-        {
-            AddProgressTool(name, item);
-            return null;
-        }
+            return AddProgressTool(name, item);
         var progress = EnsureProgress();
         if (!_chatView.FileEditGroups.TryGetValue(path, out var group))
             group = _chatView.FileEditGroups[path] = ProgressSection.Collapsed(Tr("Правки файла · ", "File edits · ") + ShortName(path), Glyphs.Edit, progress.Items);
@@ -607,6 +613,7 @@ public partial class MainWindow
 
     ToolRow AddToolRow(string id, string name, string argumentsJson, string? completedCommand = null)
     {
+        if (!ComputerTools.IsControl(name) && _chatView.Progress is { } progress) progress.Computer = null;
         if (name == "exec_command" && ArgumentOf(argumentsJson, "session_id") is { } session)
         {
             var pending = ShellTools.Sessions.Running(session);
@@ -650,7 +657,7 @@ public partial class MainWindow
         header.MouseLeftButtonUp += (_, _) => ToggleDetails(row);
         expand.Click += (_, _) => ToggleDetails(row);
         _chatView.ToolRows[id] = row;
-        row.EditGroup = AddFileEditProgress(name, row.FilePath, root);
+        row.Group = AddToolRowProgress(name, row.FilePath, root);
         return row;
     }
 
@@ -685,28 +692,37 @@ public partial class MainWindow
 
     FrameworkElement? MakeSubject(string tool, string argumentsJson, string? command)
     {
-        string? Get(string key) => ArgumentOf(argumentsJson, key);
-        TextBlock? Plain(string? text) => string.IsNullOrWhiteSpace(text) ? null : new TextBlock
+        var subject = DescribeToolSubject(tool, argumentsJson, command);
+        if (subject.File is { } file) return _links.FileRef(file, subject.Text);
+        return string.IsNullOrWhiteSpace(subject.Text) ? null : new TextBlock
         {
-            Text = text, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center,
+            Text = subject.Text, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center,
         }.Paint(ForegroundProperty, "TextMuted");
+    }
+
+    ToolSubject DescribeToolSubject(string tool, string argumentsJson, string? command, bool forOverlay = false)
+    {
+        var args = ParseObject(argumentsJson);
+        string? Get(string key) => forOverlay ? VoiceDetail(JsonUtil.Str(args?[key])) : JsonUtil.Str(args?[key]);
+        string? Preview(string? text) => forOverlay ? text : OneLine(text);
+        ToolSubject FileSubject(string? path) => new(ShortName(path), ResolvePath(path));
         return tool switch
         {
-            "exec_command" => Plain(OneLine(command)) ??
-                (Get("session_id") is { Length: > 0 } ? Plain(Tr("Получение результата", "Waiting for the result")) : null),
-            "search_files" => Plain(OneLine(Get("pattern"))),
-            "search_text" => Plain(OneLine(Get("query"))) ?? Plain(Tr("Запрос без текста", "Empty search query")),
-            LocalResearchEngine.Name when Get("action") == "search" => Plain(OneLine(Get("query"))),
-            LocalResearchEngine.Name when Get("action") == "index" => Plain(OneLine(ShortName(Get("directory")))),
-            "generate_image" => Plain(OneLine(Get("prompt"))),
-            "use_plugin" => Plain(Get("name")),
-            "read_log" => Plain(Get("log_id")),
-            "run_plugin" => Plain($"{Get("name")} · {Get("script")}"),
-            ComputerTools.Name or ComputerTools.AppName => Plain(OneLine($"{ComputerActivity(Get("action"))} {Get("element") ?? Get("path") ?? Get("text") ?? Get("window")}")),
-            "delete_path" => Plain(ShortName(Get("path"))),
-            "move_path" or "copy_path" => Plain($"{ShortName(Get("source"))} → {ShortName(Get("destination"))}"),
-            "get_system_info" or "update_plan" => null,
-            _ => Get("path") is var path && ResolvePath(path) is { } full ? _links.FileRef(full, ShortName(path)) : Plain(ShortName(path)),
+            "exec_command" => new(!string.IsNullOrWhiteSpace(command) ? Preview(command) :
+                Get("session_id") is { Length: > 0 } ? Tr("Получение результата", "Waiting for the result") : null),
+            "search_files" => new(Preview(Get("pattern"))),
+            "search_text" => new(Preview(Get("query")) is { Length: > 0 } query ? query : Tr("Запрос без текста", "Empty search query")),
+            LocalResearchEngine.Name when Get("action") == "search" => new(Preview(Get("query"))),
+            LocalResearchEngine.Name when Get("action") == "index" => new(Preview(ShortName(Get("directory")))),
+            "generate_image" => new(Preview(Get("prompt"))),
+            "use_plugin" => new(Get("name")),
+            "read_log" => new(Get("log_id")),
+            "run_plugin" => new($"{Get("name")} · {Get("script")}"),
+            ComputerTools.Name or ComputerTools.AppName => new(Preview($"{ComputerActivity(Get("action"))} {(Get("element") ?? Get("path") ?? (forOverlay ? null : Get("text")) ?? Get("window"))}".TrimEnd())),
+            "delete_path" => new(ShortName(Get("path"))),
+            "move_path" or "copy_path" => new($"{ShortName(Get("source"))} → {ShortName(Get("destination"))}"),
+            "get_system_info" or "update_plan" => default,
+            _ => FileSubject(Get("path")),
         };
     }
 
@@ -733,7 +749,7 @@ public partial class MainWindow
                 {
                     Text = Shorten(line, 220), TextWrapping = TextWrapping.Wrap, Margin = new(24, 0, 0, 6),
                 }.Paint(ForegroundProperty, isError ? "DangerText" : "Warning"));
-                if (isError) row.EditGroup?.ShowError(Shorten(line, 100));
+                if (isError) row.Group?.ShowError(Shorten(line, 100));
             }
         }
         else if (row.Name is "move_path" or "copy_path" && ResultTarget(output) is { } target)

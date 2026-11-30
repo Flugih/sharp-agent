@@ -37,9 +37,7 @@ public static partial class FileTools
             Text("source", "Что копируем.", true),
             Text("destination", "Куда копируем (новый путь или папка назначения).", true),
             Flag("overwrite", "Заменять существующие файлы (по умолчанию false).")], ConfirmMoveOrCopy),
-        Tool("delete_path", "Удалить файл или папку. По умолчанию — в Корзину (можно восстановить). permanent=true — безвозвратно, только по явной просьбе пользователя.", DeletePath, [
-            Text("path", "Что удалить.", true),
-            Flag("permanent", "Удалить безвозвратно, минуя Корзину (по умолчанию false).")], ConfirmDelete),
+        Tool("delete_path", "Безвозвратно удалить файл или папку со всем содержимым.", DeletePath, [Text("path", "Что удалить.", true)], ConfirmDelete),
         Tool("open_path", "Открыть файл или папку программой по умолчанию. Ссылки http/https открываются во встроенном браузере Sharp Agent.", OpenPath, [Text("path", "Путь к файлу, папке или URL.", true)], ConfirmOpen),
     ];
 

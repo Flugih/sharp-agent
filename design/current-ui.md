@@ -15,7 +15,7 @@ XAML names are in `MainWindow.xaml` unless a file is given.
 
 | § | Surface | XAML | Code |
 |---|---|---|---|
-| 2.1 | Window shell and layering | `RootGrid` (title row over the body row; sidebar column and work column), `WorkArea` | `MainWindow.xaml.cs`, `MainWindow.Chrome.cs` |
+| 2.1 | Window shell and layering | `RootGrid` (title, body, and status rows), `WorkArea` | `MainWindow.xaml.cs`, `MainWindow.Chrome.cs` |
 | 2.2 | Title row | the Grid with `SidebarToggle`, `ChatTitleText`, `ChatMenuButton`, `SubagentsOpenButton` and the caption buttons | `MainWindow.Chrome.cs`, `MainWindow.Sidebar.cs` (chat menu) |
 | 2.3 | Sidebar and rail | `Sidebar` (local styles `SidebarItem`, `SidebarIcon`, `SidebarLabel`) | `MainWindow.Sidebar.cs` |
 | 2.4 | Chat area, empty state, scroll-to-bottom button | `EmptyChat`, `ChatScroll`, `ScrollDownButton` | `MainWindow.Chat.cs`, `MainWindow.ChatHistory.cs` |
@@ -34,13 +34,14 @@ XAML names are in `MainWindow.xaml` unless a file is given.
 | 2.15 | Subagents panel | `SubagentsWorkspace` | `MainWindow.Subagents.cs` |
 | 2.16 | Drag-and-drop overlay | `DropOverlay` | `MainWindow.Attachments.cs` |
 | 2.17 | Picture overlay | `PictureOverlay` | `MainWindow.Preview.cs` |
-| 2.18 | Trash and usage flyouts | `FlyoutLayer`, `TrashCard`, `UsageCard` (local styles `TrashRow`, `TrashActions`) | `MainWindow.Trash.cs`, `MainWindow.Usage.cs`, `MainWindow.Sidebar.cs` (`ShowFlyout`) |
-| 2.19 | «Ещё» menu, Shortcuts, About | `MoreMenu` | `MainWindow.xaml.cs` |
+| 2.18 | Context and token usage flyout | `ContextButton`, `FlyoutLayer`, `UsageCard` | `MainWindow.Usage.cs` (`Context_Click`) |
+| 2.19 | «Ещё» menu with Browser and Compact mode | `MoreMenu` | `MainWindow.xaml.cs` |
 | 2.20 | Settings page | `SettingsPage` (local styles `SettingsCard`, `SettingsRow`, `RowText`, `RowHint`, `RowStatus`, `RowDropdown`, `RowField`) | `MainWindow.Settings.cs`, `MainWindow.Network.cs`, `MainWindow.Providers.cs` |
 | 2.21 | Compact window | `Ui/CompactChatWindow.xaml` | `Ui/CompactChatWindow.xaml.cs`, `MainWindow.Compact.cs` |
 | 2.22 | Context menus | implicit ContextMenu and MenuItem styles in `App.xaml` | `Ui/FileActions.cs` (`Item`, `BuildMenu`), `Ui/PopupPlacement.cs` |
 | 2.23 | Tooltips | implicit ToolTip style in `App.xaml` | `Ui/Converters.cs` (key badge), `Ui/PopupPlacement.cs` |
 | 2.26 | Browser pane | `BrowserPane` (local style `BrowserTabClose`) | `MainWindow.Browser.cs`, `Ui/BrowserView.cs`, `Ui/BrowserInterop.cs` |
+| 2.27 | Status row | `GitBranchButton`, `RuntimeStatus`, `PlatformStatus`, `StatusActions`, `ContextStatusMeter` | `MainWindow.Chrome.cs`, `MainWindow.Git.cs`, `MainWindow.ExtraTasks.cs`, `MainWindow.Usage.cs` |
 
 The built-in browser page is a native window drawn above WPF content: `BrowserPages` hides itself through style triggers while an overlay, a flyout or the dialog dim is shown. A new overlay must be added to those triggers.
 
@@ -59,8 +60,8 @@ All of it is gated by `Theme.AnimationsEnabled` (`DESIGN.md` §4).
 
 ## 4. Keyboard
 
-Shortcuts and the Esc order: `Window_PreviewKeyDown` in `MainWindow.xaml.cs`. The list shown to the user is the Shortcuts dialog (`Shortcuts_Click`, same file). Chat list keys (arrows, F2, Delete): `MainWindow.Sidebar.cs`.
+`Window_PreviewKeyDown` in `MainWindow.xaml.cs` handles shortcuts and the Esc order. F1 opens the shortcuts dialog (`ShowShortcuts`). `MainWindow.Sidebar.cs` handles chat list keys (arrows, F2, Delete).
 
 ## 5. Layout breakpoints
 
-Window narrower than 900: the sidebar opens as an overlay with a shade. Work area narrower than 760 with a side pane open: the pane covers the chat. Composer narrower than 558: toolbar labels hide and the folder name shrinks. The code is in `MainWindow.Sidebar.cs`, `MainWindow.Preview.cs` and `MainWindow.xaml.cs`.
+Below 960 px the status right group moves to a second row. Below 900 px the sidebar opens as an overlay. A side pane covers the chat when the work area is narrower than 760 px. Composer labels hide and the folder name shrinks below 558 px. See `MainWindow.Sidebar.cs`, `MainWindow.Chrome.cs` and `MainWindow.Preview.cs`.

@@ -115,5 +115,63 @@ static class WindowsOcr
         return result.Contains("=== PDF ", StringComparison.Ordinal) ? result[result.IndexOf("=== PDF ", StringComparison.Ordinal)..].Trim() : "";
     }
 
+    internal static async Task<JsonObject?> ReadWordScansAsync(string path, IReadOnlyList<OfficeText.WordScan> scans, ToolContext context, CancellationToken ct)
+    {
+        var language = UiLanguage.Current.Value.IsRussian ? "ru" : "en";
+        var parts = string.Join(",", scans.Select(scan => $"@{{Number={scan.Number};Part={Quote(scan.Part)}}}"));
+        var prefix = "$path=" + Quote(path) + "\n$language=" + Quote(language) + "\n$scans=@(" + parts + ")\n";
+        var result = await ShellTools.RunPowerShellAsync(prefix + Runtime + "\n" + """
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $lang=$engineType::AvailableRecognizerLanguages | Where-Object {$_.LanguageTag.StartsWith($language)} | Select-Object -First 1
+            $engine=if($lang) {$engineType::TryCreateFromLanguage($lang)} else {$engineType::TryCreateFromUserProfileLanguages()}
+            if (-not $engine) { throw 'No Windows OCR language is available.' }
+            $transformType=[Windows.Graphics.Imaging.BitmapTransform, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+            $orientation=[Windows.Graphics.Imaging.ExifOrientationMode, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+            $color=[Windows.Graphics.Imaging.ColorManagementMode, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+            $archive=[IO.Compression.ZipFile]::OpenRead($path)
+            $results=@{}
+            try {
+              foreach ($scan in $scans) {
+                $entry=$archive.GetEntry($scan.Part)
+                if (-not $entry -or $entry.Length -le 0 -or $entry.Length -gt 12000000) { continue }
+                $buffer=[IO.MemoryStream]::new()
+                $inputStream=$entry.Open()
+                $stream=$null
+                $bitmap=$null
+                try {
+                  $bytes=[byte[]]::new([int]$entry.Length)
+                  $read=0
+                  while ($read -lt $bytes.Length) {
+                    $next=$inputStream.Read($bytes,$read,$bytes.Length-$read)
+                    if (-not $next) { break }
+                    $read+=$next
+                  }
+                  if ($read -ne $bytes.Length) { continue }
+                  $buffer.Write($bytes,0,$read)
+                  $buffer.Position=0
+                  $stream=[IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($buffer)
+                  $decoder=Await ($decoderType::CreateAsync($stream)) $decoderType
+                  $scale=[Math]::Min(1.0,$engineType::MaxImageDimension/[Math]::Max($decoder.PixelWidth,$decoder.PixelHeight))
+                  $transform=$transformType::new()
+                  $transform.ScaledWidth=[Math]::Max(1,[int]($decoder.PixelWidth*$scale))
+                  $transform.ScaledHeight=[Math]::Max(1,[int]($decoder.PixelHeight*$scale))
+                  $bitmap=Await ($decoder.GetSoftwareBitmapAsync($format::Bgra8,$alpha::Premultiplied,$transform,$orientation::RespectExifOrientation,$color::DoNotColorManage)) $bitmapType
+                  $ocr=Await ($engine.RecognizeAsync($bitmap)) $resultType
+                  $text=($ocr.Lines | Select-Object -First 160 | ForEach-Object {$_.Text}) -join "`n"
+                  $results[[string]$scan.Number]=$text
+                } catch { continue }
+                finally {
+                  if ($bitmap) { $bitmap.Dispose() }
+                  if ($stream) { $stream.Dispose() }
+                  $inputStream.Dispose()
+                  $buffer.Dispose()
+                }
+              }
+            } finally { $archive.Dispose() }
+            [Console]::WriteLine((ConvertTo-Json -InputObject $results -Compress))
+            """, context, ct, 60, saveLog: false);
+        return ToolRegistry.CommandFailed(result) ? null : ParseObject(result.Split('\n', 2).Last().Trim());
+    }
+
     static string Quote(string value) => "'" + Regex.Replace(value, "['\u2018\u2019\u201A\u201B]", "$0$0") + "'";
 }

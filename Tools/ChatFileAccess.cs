@@ -5,11 +5,13 @@ internal sealed class ChatFileAccess
     readonly object _gate = new();
     readonly AsyncLocal<Run?> _current = new();
     readonly HashSet<Run> _runs = [];
+    readonly HashSet<Run> _waiting = [];
+    TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     Run? _unrestricted;
 
-    public IDisposable Begin(bool allowConcurrentReads = false)
+    public IDisposable Begin()
     {
-        var run = new Run(this, _current.Value, allowConcurrentReads);
+        var run = new Run(this, _current.Value);
         lock (_gate) _runs.Add(run);
         _current.Value = run;
         return run;
@@ -30,21 +32,42 @@ internal sealed class ChatFileAccess
         }
     }
 
-    public void RequireExclusiveAccess(bool reserve)
+    public async Task AcquireExclusiveAsync(CancellationToken ct, Action? onWaiting = null)
     {
         var owner = _current.Value;
         if (owner == null) return;
-        lock (_gate)
+        bool reported = false;
+        try
         {
-            if (_runs.Any(run => run != owner && (!run.AllowConcurrentReads || run.Paths.Count > 0 || run == _unrestricted)))
-                throw new ToolException("Пока работают другие чаты, действия с неизвестным списком изменений недоступны. Используйте файловые инструменты.");
-            if (reserve) _unrestricted = owner;
+            while (true)
+            {
+                Task next;
+                lock (_gate)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (_unrestricted == owner || _unrestricted == null && !_runs.Any(run => run != owner && run.Paths.Count > 0))
+                    {
+                        _unrestricted = owner;
+                        return;
+                    }
+                    if (owner.Paths.Count > 0 && _waiting.Any(run => run != owner && run.Paths.Count > 0))
+                        throw new ToolException("Два чата удерживают изменяемые файлы и ждут общий доступ. Выполните остальные шаги файловыми инструментами.");
+                    _waiting.Add(owner);
+                    next = _changed.Task;
+                }
+                if (!reported)
+                {
+                    reported = true;
+                    onWaiting?.Invoke();
+                }
+                await next.WaitAsync(ct);
+            }
         }
+        finally { lock (_gate) _waiting.Remove(owner); }
     }
 
-    sealed class Run(ChatFileAccess access, Run? previous, bool allowConcurrentReads) : IDisposable
+    sealed class Run(ChatFileAccess access, Run? previous) : IDisposable
     {
-        public readonly bool AllowConcurrentReads = allowConcurrentReads;
         public readonly HashSet<string> Paths = new(StringComparer.OrdinalIgnoreCase);
 
         public void Dispose()
@@ -53,6 +76,9 @@ internal sealed class ChatFileAccess
             {
                 access._runs.Remove(this);
                 if (access._unrestricted == this) access._unrestricted = null;
+                var changed = access._changed;
+                access._changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                changed.TrySetResult();
             }
             access._current.Value = previous;
         }

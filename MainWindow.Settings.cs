@@ -131,6 +131,7 @@ public partial class MainWindow
         _localPlaybackStop?.Cancel();
         _settingsVoiceSpeed = VoiceSpeeds.Any(speed => speed.Value == _state.VoiceSpeed) ? _state.VoiceSpeed : 1;
         ShowChoice(VoiceSpeedButton, VoiceSpeeds, _settingsVoiceSpeed);
+        DuckOtherAppsToggle.IsChecked = _state.DuckOtherApps;
         _settingsVoiceInputMode = _state.VoiceInputMode;
         _settingsRussianVoice = LocalVoice.RussianVoice(_state.RussianVoice);
         _settingsEnglishVoice = LocalVoice.EnglishVoice(_state.EnglishVoice);
@@ -668,6 +669,7 @@ public partial class MainWindow
         _state.LimitOverrideDay = null;
         _state.Theme = _settingsTheme;
         _state.VoiceSpeed = _settingsVoiceSpeed;
+        _state.DuckOtherApps = DuckOtherAppsToggle.IsChecked == true;
         _state.VoiceInputMode = _settingsVoiceInputMode;
         _state.RussianVoice = _settingsRussianVoice;
         _state.EnglishVoice = _settingsEnglishVoice;
@@ -680,7 +682,7 @@ public partial class MainWindow
         ApplyConfig();
         if (languageChanged)
         {
-            UpdateConfirmToggle();
+            UpdateConfirmationMode();
             ApplySidebar();
         }
         if (languageChanged || textSizeChanged) RenderCurrentChat();

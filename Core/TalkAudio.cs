@@ -6,7 +6,8 @@ sealed class TalkAudio(SherpaOnnx.VoiceActivityDetector vad, Action speechStarte
     readonly float[] _recent = new float[32 * Rate];
     long _written, _previousEnd;
     long _lastSpeech = Environment.TickCount64;
-    bool _speaking;
+    long _speechStartedAt;
+    bool _speaking, _awaitingInterruption;
     Playback? _playback;
 
     internal bool IsQuiet => Environment.TickCount64 - Volatile.Read(ref _lastSpeech) >= 1200;
@@ -35,13 +36,28 @@ sealed class TalkAudio(SherpaOnnx.VoiceActivityDetector vad, Action speechStarte
     internal void Accept(float[] samples)
     {
         long now = Environment.TickCount64;
-        if (Volatile.Read(ref _playback) is { } playback && now - 250 < playback.Stopped)
+        var playback = Volatile.Read(ref _playback);
+        bool echoWindow = playback != null && now - 250 < playback.Stopped;
+        if (echoWindow && playback != null)
             RemoveEcho(samples, playback.Samples, (int)((now - playback.Started) * Rate / 1000) - samples.Length);
         foreach (var sample in samples) _recent[_written++ % _recent.Length] = sample;
         vad.AcceptWaveform(samples);
         bool speaking = vad.IsSpeechDetected();
-        if (speaking) Volatile.Write(ref _lastSpeech, now);
-        if (speaking && !_speaking) speechStarted();
+        if (speaking)
+        {
+            if (!_speaking)
+            {
+                _speechStartedAt = now;
+                _awaitingInterruption = echoWindow;
+                if (!echoWindow) speechStarted();
+            }
+            else if (_awaitingInterruption && now - _speechStartedAt >= 300)
+            {
+                _awaitingInterruption = false;
+                speechStarted();
+            }
+            if (!_awaitingInterruption) Volatile.Write(ref _lastSpeech, now);
+        }
         _speaking = speaking;
         while (!vad.IsEmpty())
         {
@@ -51,6 +67,7 @@ sealed class TalkAudio(SherpaOnnx.VoiceActivityDetector vad, Action speechStarte
             long start = Math.Max(Math.Max(_previousEnd, _written - _recent.Length), segmentStart - Rate / 3);
             long end = Math.Min(_written, segmentStart + segment.Samples.Length);
             if (end <= start) continue;
+            if (_awaitingInterruption) { _previousEnd = end; continue; }
             var phrase = new float[end - start];
             for (int i = 0; i < phrase.Length; i++) phrase[i] = _recent[(start + i) % _recent.Length];
             _previousEnd = end;

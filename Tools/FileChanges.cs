@@ -91,7 +91,7 @@ internal static class FileChanges
     public static void Restore(ToolContext context, FileChange change)
     {
         EnsureRestorable(context, change);
-        if (ReadBackup(change, context.LogsFolder) is not { } before) { RecycleBin.Send(change.Path); return; }
+        if (ReadBackup(change, context.LogsFolder) is not { } before) { File.Delete(change.Path); return; }
         var staging = Path.Combine(Path.GetDirectoryName(change.Path)!, $".sharp-agent-{Guid.NewGuid():N}.tmp");
         try
         {

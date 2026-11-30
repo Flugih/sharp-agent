@@ -47,9 +47,9 @@ public partial class MainWindow
     void UpdateExtraTasksButton()
     {
         int count = _extraTasks.GetValueOrDefault(_agent)?.Count ?? 0;
-        ExtraTasksButton.Visibility = VisibleIf(count > 0);
-        ExtraTasksButton.Content = Tr($"Доп. задачи · {count}", $"Additional tasks · {count}");
-        UpdateLayoutWidths();
+        ExtraTasksButton.IsEnabled = count > 0;
+        ExtraTasksText.Text = Tr($"Доп. задачи · {count}", $"Additional tasks · {count}");
+        AutomationProperties.SetItemStatus(ExtraTasksButton, ExtraTasksText.Text);
     }
 
     static ListBox ExtraList()
@@ -235,8 +235,9 @@ public partial class MainWindow
         {
             if (VoiceDetail(text, 12_000) is { } answer) entries.Add(new(answer));
         };
+        agent.Notice += text => entries.Add(new(text));
         agent.Warning += text => entries.Add(new(VoiceDetail(text, 800) ?? Tr("Предупреждение", "Warning"), Warning: true));
-        using (var access = _toolContext.FileAccess.Begin(allowConcurrentReads: true))
+        using (var access = _toolContext.FileAccess.Begin())
             try
             {
                 await agent.RunAsync(input.TaskText ?? input.Text, input.Attachments, model, run.Cancellation.Token, useSelectedModel: true,

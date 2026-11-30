@@ -19,8 +19,7 @@ public partial class MainWindow
         var current = branches?.Current;
         GitBranchButton.Visibility = VisibleIf(current != null);
         GitBranchText.Text = current ?? "";
-        if (current != null) AutomationProperties.SetName(GitBranchButton, Tr($"Ветка Git: {current}. Выбрать ветку", $"Git branch: {current}. Choose branch"));
-        UpdateLayoutWidths();
+        if (current != null) SetHint(GitBranchButton, Tr($"Ветка Git: {current}. Выбрать ветку", $"Git branch: {current}. Choose branch"));
         return branches;
     }
 
@@ -29,7 +28,7 @@ public partial class MainWindow
         if (WaitForChatFile(ChatFileBusy)) return;
         var folder = _toolContext.WorkingDirectory;
         if (await RefreshGitBranchAsync(openMenu: true) is not { } branches || !GitBranchButton.IsVisible || !IsActive) return;
-        var menu = new ContextMenu { PlacementTarget = GitBranchButton, Placement = PlacementMode.Bottom, MaxHeight = 360, MaxWidth = 480 };
+        var menu = new ContextMenu { PlacementTarget = GitBranchButton, Placement = PlacementMode.Top, MaxHeight = 360, MaxWidth = 480 };
         foreach (var branch in branches.Names.Prepend(branches.Current).Distinct(StringComparer.Ordinal))
         {
             var item = FileActions.Item(branch.Replace("_", "__"), null,

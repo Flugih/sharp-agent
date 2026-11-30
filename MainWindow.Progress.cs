@@ -16,7 +16,7 @@ public partial class MainWindow
         public readonly StackPanel Items = new();
         public readonly Expander View = new() { Style = Theme.Style("ProgressSection") };
         public PlanCard? Plan;
-        public ProgressSection? Searches, Computer;
+        public ProgressSection? Searches, WebSearches, Computer;
         public bool IsRunning => _label.IsActive;
         public Shimmer Label => _label;
         public string? ReconnectStatus { get; private set; }
@@ -78,11 +78,15 @@ public partial class MainWindow
             return group;
         }
 
-        public static void AddSearch(ref ProgressSection? searches, Panel parent, UIElement item)
+        public static ProgressSection AddGroupedTool(ref ProgressSection? group, Panel parent, UIElement item, string name)
         {
-            searches ??= Collapsed(Tr("Поиск текста", "Text search"), Glyphs.Search, parent);
-            searches.Items.Children.Add(item);
-            searches.SetTitle(Tr($"Поиск текста · {searches.Items.Children.Count}", $"Text search · {searches.Items.Children.Count}"));
+            var (glyph, title) = ComputerTools.IsControl(name)
+                ? (Glyphs.Laptop, Tr("Использование компьютера", "Computer use"))
+                : Describe(name);
+            group ??= Collapsed(title, glyph, parent);
+            group.Items.Children.Add(item);
+            group.SetTitle($"{title} · {group.Items.Children.Count}");
+            return group;
         }
 
         public void Start()
@@ -272,7 +276,6 @@ public partial class MainWindow
         FlushModelProgress();
         _chatView.Commands = null;
         _chatView.SingleCommand = null;
-        if (_chatView.Progress != null) _chatView.Progress.Computer = null;
         _chatView.ReasoningRow = _chatView.CommentaryRow = null;
     }
 
@@ -488,6 +491,7 @@ public partial class MainWindow
         if (elapsed != null)
         {
             ShowFinalAnswer(markdown, elapsed, sentAt, nextActions);
+            if (!string.IsNullOrWhiteSpace(markdown)) WarmReadAloud(markdown);
             SyncCompactChat();
             _compactChat?.SetStatus(string.IsNullOrWhiteSpace(markdown) ? Tr("Запрос завершён", "Request complete") : Tr("Ответ готов", "Response ready"), "Success");
         }
@@ -515,9 +519,9 @@ public partial class MainWindow
     {
         SetProgressHint(null);
         var progress = EnsureProgress();
-        progress.Computer = null;
         _chatView.Commands = null;
         _chatView.SingleCommand = null;
+        progress.Computer = null;
         progress.Items.Children.Add(item);
     }
 
@@ -531,10 +535,12 @@ public partial class MainWindow
         var items = AgentRunner.PlanItems(ParseObject(argumentsJson));
         if (items.Count == 0) return;
         SetProgressHint(null);
-        EnsureProgress().SetPlan(items, animate: !_suppressAnimation);
+        var progress = EnsureProgress();
+        progress.Computer = null;
+        progress.SetPlan(items, animate: !_suppressAnimation);
     }
 
-    void AddProgressTool(string name, UIElement item)
+    ProgressSection? AddProgressTool(string name, UIElement item)
     {
         var current = EnsureProgress();
         if (ComputerTools.IsControl(name))
@@ -542,23 +548,24 @@ public partial class MainWindow
             SetProgressHint(null);
             _chatView.Commands = null;
             _chatView.SingleCommand = null;
-            current.Computer ??= ProgressSection.Collapsed(Tr("Использование компьютера", "Computer use"), Glyphs.Laptop, current.Items);
-            current.Computer.Items.Children.Add(item);
-            return;
+            var children = current.Items.Children;
+            if (children.Count == 0 || children[^1] != current.Computer?.View) current.Computer = null;
+            ProgressSection.AddGroupedTool(ref current.Computer, current.Items, item, name);
+            return null;
         }
-        current.Computer = null;
-        if (name == "search_text")
+        if (name is "search_text" or WebResearch.Name)
         {
             SetProgressHint(null);
             _chatView.Commands = null;
             _chatView.SingleCommand = null;
-            ProgressSection.AddSearch(ref current.Searches, current.Items, item);
-            return;
+            ref var searches = ref (name == WebResearch.Name ? ref current.WebSearches : ref current.Searches);
+            var group = ProgressSection.AddGroupedTool(ref searches, current.Items, item, name);
+            return name == WebResearch.Name ? group : null;
         }
         if (name is not ("exec_command" or "run_command" or "run_plugin"))
         {
             AddProgressItem(item);
-            return;
+            return null;
         }
         var rows = current.Items.Children;
         var last = rows.Count > 0 ? rows[^1] : null;
@@ -569,7 +576,7 @@ public partial class MainWindow
             {
                 AddProgressItem(item);
                 _chatView.SingleCommand = item;
-                return;
+                return null;
             }
             commands = _chatView.Commands = new(Tr("Команды · 2", "Commands · 2"), Glyphs.Terminal) { View = { IsExpanded = true } };
             _chatView.SingleCommand = null;
@@ -580,5 +587,6 @@ public partial class MainWindow
         commands.Items.Children.Add(item);
         int count = commands.Items.Children.Count;
         commands.SetTitle(Tr($"Команды · {count}", $"Commands · {count}"), animate: false);
+        return null;
     }
 }

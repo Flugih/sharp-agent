@@ -154,7 +154,7 @@ public partial class MainWindow
         }
         var pending = files.Where(file => !file.Undone).ToArray();
         if (pending.Length == 0 || pending.Any(file => file.Change == null) || !DarkDialog.Ask(this, Tr("Отменить изменения?", "Undo changes?"),
-                Tr("Прежние версии файлов будут восстановлены. Новые файлы переместятся в Корзину.", "Previous versions will be restored. New files will be moved to the Recycle Bin."), Tr("Отменить изменения", "Undo changes"), Tr("Оставить", "Keep"), danger: true))
+                Tr("Прежние версии файлов будут восстановлены. Новые файлы будут удалены навсегда.", "Previous versions will be restored. New files will be permanently deleted."), Tr("Отменить изменения", "Undo changes"), Tr("Оставить", "Keep"), danger: true))
             return;
         var restored = new List<(FileChange, int)>();
         int restoredFiles = 0;

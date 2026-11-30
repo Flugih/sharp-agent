@@ -11,7 +11,7 @@ static class AppCache
         if (Interlocked.Exchange(ref _running, 1) != 0) return;
         try
         {
-            CleanupVerificationArtifacts(AppPaths.LegacyFolder, RecycleBin.Send);
+            CleanupVerificationArtifacts(AppPaths.LegacyFolder);
             Prune(AppPaths.CacheFolder, CacheLimit, TimeSpan.FromDays(30));
             Prune(AppPaths.TempFolder, TempLimit, TimeSpan.FromDays(2));
             Prune(AppPaths.LogsFolder, LogLimit, TimeSpan.FromDays(CommandLog.KeepDays), toolsOnly: true);
@@ -21,7 +21,7 @@ static class AppCache
         finally { Volatile.Write(ref _running, 0); }
     }
 
-    internal static void CleanupVerificationArtifacts(string project, Action<string> recycle, DateTime? nowUtc = null)
+    internal static void CleanupVerificationArtifacts(string project, DateTime? nowUtc = null)
     {
         if (!File.Exists(Path.Combine(project, "SharpAgent.csproj"))) return;
         var scratch = new DirectoryInfo(Path.Combine(project, ".sharpagent"));
@@ -40,7 +40,7 @@ static class AppCache
                     using (var lease = marker.Open(FileMode.Open, FileAccess.Read, FileShare.None))
                     using (var reader = new StreamReader(lease, Encoding.ASCII))
                         if (lease.Length != run.Name.Length || reader.ReadToEnd() != run.Name || ContainsRecentEntries(run)) continue;
-                    if (LocalDirectory(run)) recycle(run.FullName);
+                    if (LocalDirectory(run)) run.Delete(recursive: true);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             }

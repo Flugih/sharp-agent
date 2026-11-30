@@ -22,7 +22,9 @@ partial class AgentRunner
         public bool ArchivedTurns { get; set; }
         public Dictionary<string, string?> SavedResults { get; } = new(StringComparer.Ordinal);
         public Dictionary<int, (int Chars, string? State, string? Text)> ResultPreviews { get; } = [];
+        public List<(string CallId, ToolImage Image)> DocumentImages { get; } = [];
         public Task<CompactionResult?>? Compaction { get; set; }
+        public DesktopProgress? Desktop { get; set; }
         public CancellationToken CompactionToken => compaction.Token;
         public string CompactionCancellation => turnToken.IsCancellationRequested ? "user_cancelled" :
             CompactionToken.IsCancellationRequested ? "turn_ended" : "compaction_timeout";
@@ -122,7 +124,7 @@ partial class AgentRunner
             for (int i = first; i <= last; i++)
             {
                 var message = original[i];
-                if (from + i == currentUser) continue;
+                if (from + i == currentUser || Role(projected[i]) == null) continue;
                 saved += HistoryCompressor.Estimate(projected[i]);
                 if (Role(message) == "user")
                 {

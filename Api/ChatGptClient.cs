@@ -224,11 +224,22 @@ public class OpenAiResponsesClient : IChatProvider
             return FinishResponse([], ParseObject(await response.Content.ReadAsStringAsync(ct))
                 ?? throw new ApiException($"{ServiceName} вернул ответ в неизвестном формате. Нажмите «Повторить»."), requestId);
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(ct));
+        return await ReadResponseAsync(reader, requestId, reportText, reportProgress, ct, reportActivity);
+    }
+
+    internal async Task<ChatResult> ReadResponseAsync(TextReader reader, string? requestId, Action<string?, bool> reportText,
+        Action<ModelProgress> reportProgress, CancellationToken ct, Action reportActivity)
+    {
         List<JsonObject> items = [];
         var summaries = new SortedDictionary<(long Output, long Part), string>();
         HashSet<long> commentaryItems = [];
         List<string> commentary = [];
-        void ReportProgress() => reportProgress(new(Join(summaries.Values), Join(commentary)));
+        long nextProgress = 0;
+        void ReportProgress()
+        {
+            nextProgress = Environment.TickCount64 + 100;
+            reportProgress(new(Join(summaries.Values), Join(commentary)));
+        }
         long? textItem = null;
         bool calls = false;
         while (await reader.ReadLineAsync(ct) is { } line)
@@ -251,6 +262,11 @@ public class OpenAiResponsesClient : IChatProvider
                 case "response.output_item.added" when Str((data["item"] as JsonObject)?["type"]) == "function_call":
                     calls = true;
                     reportText("", true);
+                    break;
+                case "response.reasoning_summary_text.delta" when Str(data["delta"]) is { Length: > 0 } fragment:
+                    var key = (output, Long(data["summary_index"]));
+                    summaries[key] = summaries.GetValueOrDefault(key) + fragment;
+                    if (Environment.TickCount64 >= nextProgress) ReportProgress();
                     break;
                 case "response.reasoning_summary_text.done" when Str(data["text"]) is { } summary:
                     summaries[(output, Long(data["summary_index"]))] = summary;

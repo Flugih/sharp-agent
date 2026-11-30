@@ -36,12 +36,15 @@ public partial class MainWindow
     AgentRunner _agent = null!;
     ChatApiClient? _tooken;
     IChatProvider? _provider;
-    bool _confirmOff, _startupChatReady;
+    ConfirmationMode _confirmationMode;
+    bool _startupChatReady;
 
     public MainWindow()
     {
         ApplyTheme();
         InitializeComponent();
+        RuntimeStatus.Text = $".NET {Environment.Version.ToString(3)}";
+        PlatformStatus.Text = $"Windows-{RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant()}";
         ChatTextSize.Extra = _state.LargeChatText ? 1 : 0;
         InputBox.FontSize = 14 + ChatTextSize.Extra;
         _paths = new(() => _toolContext.WorkingDirectory);
@@ -61,6 +64,8 @@ public partial class MainWindow
             EndTalk();
             StopAppUpdates();
             _localPlaybackStop?.Cancel();
+            ReleasePlaybackVoice();
+            _voiceDucking.Dispose();
             _voiceInstall?.Cancel();
             _toolContext.ProjectWatcher.ProgressChanged -= OnIndexProgressChanged;
             _toolContext.ProjectWatcher.Dispose();
@@ -69,6 +74,7 @@ public partial class MainWindow
             CloseOfficePreview();
             _computerOverlay?.Dispose();
             _computerOverlay = null;
+            _computerRun = null;
             ResetBrowserNetwork(closing: true);
             FileActions.Notify -= notice;
             var compact = _compactChat;
@@ -77,6 +83,7 @@ public partial class MainWindow
         };
         _subagentTimer.Tick += (_, _) => UpdateSubagentTimes();
         _cacheTimer.Tick += (_, _) => _ = Task.Run(AppCache.Maintain);
+        _playbackIdle.Tick += (_, _) => ReleasePlaybackVoice();
         _voiceTimer.Tick += (_, _) => OnVoiceTick();
         _talkTimer.Tick += (_, _) => OnTalkTick();
         RestoreWindowPlacement();
@@ -101,10 +108,9 @@ public partial class MainWindow
         _config = AppConfig.Load();
         _agent = CreateAgent();
         ApplyConfig();
-        UpdateConfirmToggle();
+        UpdateConfirmationMode();
         ApplySidebar();
         var startupChat = OpenStartupChatAsync();
-        UpdateTrashCount();
         _ = LoadChatsAsync();
         _ = Task.Run(AppCache.Maintain);
         _cacheTimer.Start();
@@ -174,8 +180,6 @@ public partial class MainWindow
     {
         if (!Theme.Apply(Application.Current.Resources, _state.Theme)) return;
         WindowEffects.ApplyFrame(this, ((SolidColorBrush)Theme.Line).Color);
-        if (_config == null) return;
-        UpdateBalanceIndicator();
     }
 
     string? SaveEnv(Dictionary<string, string?> values)
@@ -284,42 +288,45 @@ public partial class MainWindow
 
     void ModePill_Click(object s, RoutedEventArgs e) => ShowSettings();
 
-    void ConfirmToggle_Checked(object s, RoutedEventArgs e)
+    static string ConfirmationLabel(ConfirmationMode mode) => mode switch
     {
-        _confirmOff = false;
-        if (IsLoaded) UpdateConfirmToggle();
-    }
+        ConfirmationMode.AutoApprove => Tr("Подтверждать за меня", "Approve for me"),
+        ConfirmationMode.FullAccess => Tr("Полный доступ", "Full access"),
+        _ => Tr("Спрашивать меня", "Ask me"),
+    };
 
-    void ConfirmToggle_Unchecked(object s, RoutedEventArgs e)
-    {
-        if (!DarkDialog.Ask(this, Tr("Отключить подтверждения?", "Turn off confirmations?"),
-                Tr("Агент сможет удалять и перезаписывать файлы и выполнять команды, ни о чём не спрашивая. Подтверждения снова включатся при следующем запуске программы.",
-                    "The agent will be able to delete or overwrite files and run commands without asking. Confirmations will turn back on when you restart the app."),
-                Tr("Отключить", "Turn off"), danger: true))
+    void ConfirmationButton_Click(object s, RoutedEventArgs e) => PickChoice(ConfirmationButton,
+        Enum.GetValues<ConfirmationMode>().Select(mode => (mode, ConfirmationLabel(mode))).ToArray(), _confirmationMode, mode =>
         {
-            ConfirmToggle.IsChecked = true;
-            return;
-        }
-        _confirmOff = true;
-        UpdateConfirmToggle();
-    }
+            if (mode == _confirmationMode) return;
+            if (mode == ConfirmationMode.FullAccess && !DarkDialog.Ask(this, Tr("Включить полный доступ?", "Enable full access?"),
+                    Tr("Агент сможет выполнять команды и работать с файлами без запросов на разрешение. При следующем запуске программы запросы снова включатся.",
+                        "The agent can run commands and work with files without asking for permission. Prompts return when you restart the app."),
+                    Tr("Включить", "Enable"), danger: true)) return;
+            _confirmationMode = mode;
+            UpdateConfirmationMode();
+        });
 
-    void UpdateConfirmToggle()
+    void UpdateConfirmationMode()
     {
-        bool on = !_confirmOff;
-        ConfirmIcon.Text = on ? Glyphs.Shield : Glyphs.Warning;
-        ConfirmLabel.Text = on ? Tr("Подтверждения", "Confirmations") : Tr("Без подтверждений", "Confirmations off");
-        ConfirmToggle.ToolTip = on
-            ? Tr("Агент спрашивает разрешение перед удалением, перезаписью файлов и запуском команд.", "The agent asks before deleting or overwriting files and running commands.")
-            : Tr("Агент удаляет, перезаписывает файлы и запускает команды без вопросов.", "The agent can delete or overwrite files and run commands without asking.");
-        AutomationProperties.SetName(ConfirmToggle, on ? Tr("Подтверждения включены", "Confirmations on") : Tr("Подтверждения выключены", "Confirmations off"));
-        ConfirmToggle.Paint(ForegroundProperty, on ? "TextDim" : "Warning");
+        bool full = _confirmationMode == ConfirmationMode.FullAccess;
+        ConfirmIcon.Text = full ? Glyphs.Warning : Glyphs.Shield;
+        ConfirmLabel.Text = ConfirmationLabel(_confirmationMode);
+        ConfirmLabel.Paint(ForegroundProperty, full ? "Warning" : "TextDim");
+        ConfirmIcon.Paint(ForegroundProperty, full ? "Warning" : "TextDim");
+        ConfirmationButton.ToolTip = _confirmationMode switch
+        {
+            ConfirmationMode.AutoApprove => Tr("Обычные действия подтверждаются автоматически. Для доступа вне проекта и управления компьютером агент спросит разрешение.",
+                "Routine actions are approved automatically. The agent asks before accessing paths outside the project or using the computer."),
+            ConfirmationMode.FullAccess => Tr("Действия агента выполняются без запросов на разрешение.", "Agent actions run without permission prompts."),
+            _ => Tr("Агент показывает запросы на разрешение.", "The agent shows permission prompts."),
+        };
+        AutomationProperties.SetName(ConfirmationButton, Tr($"Режим подтверждений: {ConfirmLabel.Text}", $"Confirmation mode: {ConfirmLabel.Text}"));
     }
 
     Task<bool> ConfirmAsync(ConfirmRequest request, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (_confirmOff && !request.AlwaysAsk) return Task.FromResult(true);
         SetTaskbar(TaskbarItemProgressState.Paused);
         var owner = ActiveChatWindow;
         WindowEffects.Flash(owner);
@@ -394,7 +401,7 @@ public partial class MainWindow
         bool resume = !hasDraft && !running && _talk == null && _agent?.CanContinue == true;
         bool endTalk = _talk != null && !hasDraft;
         bool startTalk = !hasDraft && !endTalk && !resume;
-        bool showSend = !VoiceShown && (!running || _talk != null || startTalk);
+        bool showSend = !VoiceShown && (!running || _talk != null);
         SendButton.Visibility = VisibleIf(showSend);
         StopButton.Margin = running && showSend ? new(0, 0, 4, 0) : new(0);
         SendButton.IsEnabled = endTalk || (startTalk ? !_talkClosing && MicButton.IsEnabled
@@ -560,7 +567,7 @@ public partial class MainWindow
             FinishTalkTask(agent, session.Voice, cts.IsCancellationRequested);
             cts.Dispose();
             _runs.Remove(agent);
-            if (session.ComputerUsing) UpdateComputerUseOverlay();
+            if (_computerRun == session) UpdateComputerUseOverlay();
             if (_agent == agent)
             {
                 ClearDraft(interrupted: true);
@@ -646,10 +653,10 @@ public partial class MainWindow
             (ctrl, Key.O) => () => Attach_Click(this, e),
             (ctrlShift, Key.O) => () => OpenWorkDir_Click(this, e),
             (ctrlShift, Key.C) => () => CopyLastAnswer_Click(this, e),
-            (ctrl, Key.B) => () => Balance_Click(this, e),
+            (ctrl, Key.B) => () => Context_Click(this, e),
             (ctrl, Key.OemComma) => ShowSettings,
             (ctrl, Key.L) => () => InputBox.Focus(),
-            (none, Key.F1) => () => Shortcuts_Click(this, e),
+            (none, Key.F1) => ShowShortcuts,
             (none, Key.F10) => () => More_Click(this, e),
             (none, Key.PageUp or Key.PageDown) when InputBox.LineCount <= 1 && !IsShown(SubagentsWorkspace) &&
                 (ReferenceEquals(Keyboard.FocusedElement, InputBox) || Keyboard.FocusedElement is not TextBoxBase) =>
@@ -667,7 +674,7 @@ public partial class MainWindow
         MoreMenu.IsOpen = true;
     }
 
-    void Shortcuts_Click(object s, RoutedEventArgs e)
+    void ShowShortcuts()
     {
         (string Keys, string Action)[] rows =
         [
@@ -676,7 +683,7 @@ public partial class MainWindow
             ("Ctrl+N", Tr("новый чат", "new chat")), ("Ctrl+H", Tr("показать или скрыть список чатов", "toggle chat list")), ("F2, Delete", Tr("переименовать, удалить чат в списке", "rename or delete the selected chat")),
             ("Ctrl+K", Tr("поиск по чатам и рабочей папке", "search chats and the working folder")),
             ("Ctrl+O", Tr("прикрепить файлы", "attach files")), ("Ctrl+V", Tr("вставить файлы или скриншот из буфера", "paste files or a screenshot")),
-            ("Ctrl+Shift+O", Tr("открыть рабочую папку", "open working folder")), ("Ctrl+Shift+C", Tr("скопировать последний ответ", "copy latest response")), ("Ctrl+B", Tr("баланс и расход", "balance and usage")),
+            ("Ctrl+Shift+O", Tr("открыть рабочую папку", "open working folder")), ("Ctrl+Shift+C", Tr("скопировать последний ответ", "copy latest response")), ("Ctrl+B", Tr("контекст и расход токенов", "context and token usage")),
             ("Ctrl+,", Tr("настройки", "settings")), ("Ctrl+L", Tr("перейти в поле ввода", "focus the message box")), ("PageUp, PageDown", Tr("листать переписку", "scroll chat")), ("F10", Tr("другие команды", "more actions")),
         ];
         var grid = new Grid { ColumnDefinitions = { new() { Width = GridLength.Auto }, new() } };
@@ -696,20 +703,4 @@ public partial class MainWindow
         }
         DarkDialog.Show(this, Tr("Сочетания клавиш", "Keyboard shortcuts"), grid);
     }
-
-    void About_Click(object s, RoutedEventArgs e) => DarkDialog.Show(this, "Sharp Agent", new StackPanel
-    {
-        Children =
-        {
-            new TextBlock { Text = Tr($"Версия {App.Version}", $"Version {App.Version}"), Margin = new(0, 0, 0, 8) },
-            new TextBlock
-            {
-                Text = Tr($"ИИ-агент для работы с файлами и папками на этом компьютере. Работает от вашего имени, без прав администратора. Провайдер выбирается в настройках. Всё своё хранит в папке {FolderKind}.",
-                    $"An AI agent for working with files on this computer. It runs as your user without administrator rights. Choose a provider in settings. The app stores its files in the {FolderKind} folder."),
-                TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 0, 16),
-            }.Paint(TextBlock.ForegroundProperty, "TextSoft"),
-            new TextBlock { Text = Tr($"Папка {FolderKind}", $"{FolderKind} folder"), FontSize = 13, Margin = new(0, 0, 0, 8) }.Paint(TextBlock.ForegroundProperty, "TextDim"),
-            _links.FileChip(AppPaths.AppFolder, AppPaths.AppFolder),
-        },
-    });
 }

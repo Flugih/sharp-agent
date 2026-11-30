@@ -15,7 +15,7 @@ public partial class MainWindow
         public readonly StackPanel Activity = new();
         public readonly Dictionary<string, Shimmer> Tools = new();
         public TextBlock? Commentary;
-        public ProgressSection? Searches, Computer;
+        public ProgressSection? Searches, WebSearches, Computer;
     }
 
     readonly Dictionary<string, SubagentRow> _subagentRows = new();
@@ -48,15 +48,15 @@ public partial class MainWindow
         }
         if (newTool && update.Action is { } call)
         {
-            if (!ComputerTools.IsControl(call.Name)) row.Computer = null;
             var description = Describe(call.Name, call.ArgumentsJson);
             var label = call.Name == LocalResearchEngine.Name ? description.Label : Activity(call.Name, call.ArgumentsJson).Trim();
             var text = new Shimmer { Text = label, TextWrapping = TextWrapping.Wrap, IsActive = true };
-            if (call.Name == "search_text")
+            if (call.Name is "search_text" or WebResearch.Name)
             {
-                text.Text = OneLine(ArgumentOf(call.ArgumentsJson, "query"));
+                if (call.Name == "search_text") text.Text = OneLine(ArgumentOf(call.ArgumentsJson, "query"));
                 text.Margin = new(0, 3, 0, 3);
-                ProgressSection.AddSearch(ref row.Searches, row.Activity, text);
+                ref var searches = ref (call.Name == WebResearch.Name ? ref row.WebSearches : ref row.Searches);
+                ProgressSection.AddGroupedTool(ref searches, row.Activity, text, call.Name);
             }
             else
             {
@@ -66,10 +66,7 @@ public partial class MainWindow
                     Children = { GlyphText(description.Glyph, 16, "TextMuted", new(0, 2, 10, 0), false), text },
                 };
                 if (ComputerTools.IsControl(call.Name))
-                {
-                    row.Computer ??= ProgressSection.Collapsed(Tr("Использование компьютера", "Computer use"), Glyphs.Laptop, row.Activity);
-                    row.Computer.Items.Children.Add(item);
-                }
+                    ProgressSection.AddGroupedTool(ref row.Computer, row.Activity, item, call.Name);
                 else row.Activity.Children.Add(item);
             }
             row.Tools.Add(call.Id, text);
@@ -80,6 +77,7 @@ public partial class MainWindow
             tool.Text = (done.Name is "search_text" or LocalResearchEngine.Name ? tool.Text : Describe(done.Name).Label) + (failed ? " · ошибка" : " · выполнено");
             tool.IsActive = false;
             tool.Base = failed ? "Warning" : "TextMuted";
+            if (done.Name == WebResearch.Name && done.IsError) row.WebSearches?.ShowError(Tr("Поиск не выполнен", "Search failed"));
         }
         if (update.Failed && update.Elapsed != null)
         {

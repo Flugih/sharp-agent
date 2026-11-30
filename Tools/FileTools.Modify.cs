@@ -201,22 +201,34 @@ public static partial class FileTools
     {
         var path = Path.TrimEndingDirectorySeparator(c.Resolve(a.Required("path")));
         if (!Path.Exists(path)) throw new ToolException($"Не найдено: {path}");
-        if (IsProtected(path))
+        if (IsProtected(path) || IsProtected(FinalPath(path)))
             throw new ToolException($"Отказано: {path} — корень диска или системная папка пользователя, удалять её целиком нельзя.");
+        c.GuardSecrets(path);
         c.GuardWrite(path);
-        if (!a.Bool("permanent")) { RecycleBin.Send(path); return $"Перемещено в Корзину: {path}"; }
-        if (Directory.Exists(path))
+        ct.ThrowIfCancellationRequested();
+        var attributes = File.GetAttributes(path);
+        if (attributes.HasFlag(FileAttributes.Directory))
         {
-            foreach (var file in new DirectoryInfo(path).EnumerateFiles("*", Everything))
+            bool recursive = !attributes.HasFlag(FileAttributes.ReparsePoint);
+            if (recursive)
             {
+                var readOnly = new List<FileInfo>();
+                foreach (var entry in new DirectoryInfo(path).EnumerateFileSystemInfos("*", new EnumerationOptions
+                         { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false }))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    c.GuardSecrets(entry.FullName);
+                    if (entry is FileInfo { IsReadOnly: true } file) readOnly.Add(file);
+                }
                 ct.ThrowIfCancellationRequested();
-                if (file.IsReadOnly) file.IsReadOnly = false;
+                foreach (var file in readOnly) file.IsReadOnly = false;
             }
-            Directory.Delete(path, true);
+            Directory.Delete(path, recursive);
         }
         else
         {
-            new FileInfo(path).IsReadOnly = false;
+            if (attributes.HasFlag(FileAttributes.ReadOnly) && !attributes.HasFlag(FileAttributes.ReparsePoint))
+                File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
             File.Delete(path);
         }
         return $"Удалено безвозвратно: {path}";
@@ -274,11 +286,10 @@ public static partial class FileTools
     static ConfirmRequest? ConfirmDelete(ToolArgs a, ToolContext c)
     {
         var path = GuardedPath(a, c);
-        if (!Path.Exists(path) || IsProtected(path)) return null;
+        if (!Path.Exists(path) || IsProtected(path) || IsProtected(FinalPath(path))) return null;
+        c.GuardSecrets(path);
         var (what, content) = Directory.Exists(path) ? ("папку", "Вместе со всем содержимым. ") : ("файл", "");
-        return a.Bool("permanent")
-            ? new($"Удалить {what} безвозвратно?", path, "Удалить навсегда", Danger: true, Note: content + "Корзина не используется — восстановить не получится.")
-            : new($"Удалить {what} в Корзину?", path, "Удалить в Корзину", Note: content + "Восстановить можно из Корзины.");
+        return new($"Удалить {what} безвозвратно?", path, "Удалить навсегда", Danger: true, Note: content + "Восстановить не получится.");
     }
 
     static ConfirmRequest? ConfirmOpen(ToolArgs a, ToolContext c)

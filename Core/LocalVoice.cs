@@ -1,4 +1,3 @@
-using System.Media;
 using SherpaOnnx;
 
 namespace SharpAgent.Core;
@@ -112,53 +111,76 @@ sealed class LocalVoice : IDisposable
 
     internal async Task SpeakAsync(string text, ReplyLanguage language, double speed, CancellationToken ct, TalkAudio? capture = null, Action? playbackStarted = null)
     {
+        using var chunks = SpeechChunks(text).GetEnumerator();
+        if (!chunks.MoveNext()) return;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var audio = await SynthesizeAsync(chunks.Current, language, speed, stop.Token).ConfigureAwait(false);
+        while (true)
+        {
+            var playing = PlayAsync(audio, stop.Token, capture, playbackStarted);
+            if (audio.Pcm.Length > 0) playbackStarted = null;
+            if (!chunks.MoveNext())
+            {
+                await playing.ConfigureAwait(false);
+                return;
+            }
+            var next = SynthesizeAsync(chunks.Current, language, speed, stop.Token);
+            if (await Task.WhenAny(playing, next).ConfigureAwait(false) == playing && !playing.IsCompletedSuccessfully) stop.Cancel();
+            await Task.WhenAll(playing, next).ConfigureAwait(false);
+            audio = await next.ConfigureAwait(false);
+        }
+    }
+
+    internal static IEnumerable<string> SpeechChunks(string text)
+    {
+        bool first = true;
+        for (int at = 0; at < text.Length;)
+        {
+            int length = Math.Min(first ? 120 : 500, text.Length - at);
+            if (at + length < text.Length)
+            {
+                int end = text.LastIndexOfAny(['\n', '.', '!', '?'], at + length - 1, length);
+                int minimum = at + (first ? 24 : 100);
+                if (end < minimum) end = text.LastIndexOf(' ', at + length - 1, length);
+                if (end >= minimum) length = end + 1 - at;
+            }
+            var chunk = text.Substring(at, length).Trim();
+            at += length;
+            if (!chunk.Any(char.IsLetterOrDigit)) continue;
+            first = false;
+            yield return chunk;
+        }
+    }
+
+    internal async Task<(short[] Pcm, int Rate)> SynthesizeAsync(string text, ReplyLanguage language, double speed, CancellationToken ct)
+    {
         ct.ThrowIfCancellationRequested();
         if (language == ReplyLanguage.Russian) text = TalkWords.RussianPlaybackText(text);
-        if (!text.Any(char.IsLetterOrDigit)) return;
-        using var stream = new MemoryStream();
-        int rate, count;
+        if (!text.Any(char.IsLetterOrDigit)) return ([], 0);
+        int rate;
+        short[] pcm;
         if (language == ReplyLanguage.Russian && _silero != null)
         {
-            var pcm = await _silero.GenerateAsync(text, _russianVoice, speed, ct).ConfigureAwait(false);
+            var bytes = await _silero.GenerateAsync(text, _russianVoice, speed, ct).ConfigureAwait(false);
             rate = SileroSpeech.SampleRate;
-            count = pcm.Length / 2;
-            using var writer = new BinaryWriter(stream, Encoding.ASCII, leaveOpen: true);
-            VoiceRecorder.WriteWaveHeader(writer, rate, pcm.Length);
-            writer.Write(pcm);
+            pcm = MemoryMarshal.Cast<byte, short>(bytes).ToArray();
         }
-        else (rate, count) = await Task.Run(() =>
+        else (rate, pcm) = await Task.Run(() =>
         {
             var audio = SpeechEngine(language).Generate(text, (float)speed, 0);
             try
             {
                 var samples = audio.Samples;
-                using var writer = new BinaryWriter(stream, Encoding.ASCII, leaveOpen: true);
-                VoiceRecorder.WriteWaveHeader(writer, audio.SampleRate, samples.Length * 2);
-                foreach (var sample in samples) writer.Write((short)(Math.Clamp(sample, -1, 1) * short.MaxValue));
-                return (audio.SampleRate, samples.Length);
+                return (audio.SampleRate, Array.ConvertAll(samples, sample => (short)(Math.Clamp(sample, -1, 1) * short.MaxValue)));
             }
             finally { audio.Dispose(); }
         }, ct).ConfigureAwait(false);
-        if (rate <= 0 || count == 0) return;
-        stream.Position = 0;
-        ct.ThrowIfCancellationRequested();
-        using var player = new SoundPlayer(stream);
-        player.Load();
-        ct.ThrowIfCancellationRequested();
-        if (capture != null)
-            capture.BeginPlayback(MemoryMarshal.Cast<byte, short>(stream.GetBuffer().AsSpan(VoiceRecorder.WavHeaderBytes, count * sizeof(short))).ToArray(), rate);
-        try
-        {
-            player.Play();
-            playbackStarted?.Invoke();
-            await Task.Delay(TimeSpan.FromSeconds((double)count / rate), ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            player.Stop();
-            capture?.EndPlayback();
-        }
+        return (pcm, rate);
     }
+
+    internal static Task PlayAsync((short[] Pcm, int Rate) audio, CancellationToken ct, TalkAudio? capture, Action? playbackStarted) =>
+        audio.Rate > 0 && audio.Pcm.Length > 0
+            ? Task.Run(() => SpeechPlayback.Play(audio.Pcm, audio.Rate, ct, capture, playbackStarted), ct) : Task.CompletedTask;
 
     internal void PrepareSpeech(ReplyLanguage language)
     {

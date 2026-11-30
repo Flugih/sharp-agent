@@ -17,13 +17,24 @@ public partial class MainWindow
         public ExtraTask? Extra { get; init; }
         public ConfirmRequest? VoicePermission;
         public bool VoicePermissionAnnounced;
-        public bool LimitDeclined, ComputerUsing;
+        public bool LimitDeclined;
+        public ComputerRun? Computer;
+    }
+
+    sealed class ComputerRun
+    {
+        public string Status = "";
+        public ComputerUseOverlay.ToolActivity? Activity;
+        public string? Detail, Reasoning, ToolId;
+        public StringBuilder? Draft;
+        public object? Stream;
     }
 
     readonly Dictionary<AgentRunner, ChatRun> _runs = [];
     readonly Dictionary<string, (string Message, ErrorFix Fix)> _chatErrors = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, (string Text, Attachment[] Files)> _chatDrafts = new(StringComparer.OrdinalIgnoreCase);
     ComputerUseOverlay? _computerOverlay;
+    ChatRun? _computerRun;
     ChatRun? CurrentRun => _agent != null ? _runs.GetValueOrDefault(_agent) : null;
     CancellationTokenSource? _cts => CurrentRun?.Cancellation;
     bool AnyRunning => _runs.Count > 0;
@@ -51,16 +62,35 @@ public partial class MainWindow
         agent.CanSpendAsync = () => CheckLimitsAsync(agent);
         agent.AssistantText += (text, elapsed, sentAt) =>
         {
-            if (elapsed != null && _runs.TryGetValue(agent, out var run))
-                run.Voice.Report = VoiceDetail(text, 700);
+            if (_runs.TryGetValue(agent, out var run))
+            {
+                if (elapsed != null) run.Voice.Report = VoiceDetail(text, 700);
+                if (run.Computer is { } computer && VoiceDetail(text) is { } detail)
+                    SetComputerProgress(run, computer.Draft == null ? Tr("Сообщение агента", "Agent message") : computer.Status,
+                        detail, streaming: true);
+            }
             var actions = elapsed != null && agent.History.Count > 0 ? AgentRunner.NextActionsOf(agent.History[^1]) : [];
             Publish(agent, () => OnAssistantText(text, elapsed, sentAt, actions));
         };
         agent.AssistantDelta += (text, usesTools) => PublishDelta(agent, text, usesTools);
         agent.ProgressReported += progress =>
         {
-            if (_runs.TryGetValue(agent, out var run) && progress.Commentary is { Length: > 0 } commentary)
-                run.Voice.Finding = VoiceDetail(commentary, 400);
+            if (_runs.TryGetValue(agent, out var run))
+            {
+                if (progress.Commentary is { Length: > 0 } commentary) run.Voice.Finding = VoiceDetail(commentary, 400);
+                if (run.Computer is { } computer)
+                {
+                    if (!string.IsNullOrWhiteSpace(progress.Reasoning)) computer.Reasoning = ComputerStreamPreview(progress.Reasoning);
+                    if (!string.IsNullOrWhiteSpace(progress.Commentary))
+                    {
+                        var message = ComputerStreamPreview(progress.Commentary);
+                        var detail = computer.Reasoning == null ? message : message == null ? computer.Reasoning : computer.Reasoning + "\n\n" + message;
+                        SetComputerProgress(run, Tr("Сообщение агента", "Agent message"), detail, streaming: true);
+                    }
+                    else if (computer.Draft == null && !string.IsNullOrWhiteSpace(progress.Reasoning))
+                        SetComputerProgress(run, Tr("Рассуждаю…", "Reasoning…"), computer.Reasoning, streaming: true);
+                }
+            }
             Publish(agent, () => OnModelProgress(progress), progress: true);
         };
         agent.ToolCallStarted += call =>
@@ -73,6 +103,7 @@ public partial class MainWindow
                         ArgumentOf(call.ArgumentsJson, "name") ?? call.Name, 260) ?? call.Name;
                 else if (call.Name == "update_plan")
                     run.Voice.PendingPlans[call.Id] = AgentRunner.PlanItems(ParseObject(call.ArgumentsJson));
+                if (run.Computer != null && !ComputerTools.IsControl(call.Name)) ShowComputerTool(run, call);
             }
             Publish(agent, () => OnToolCallStarted(call));
         };
@@ -91,25 +122,43 @@ public partial class MainWindow
                     UpdateTalkPlan(agent, run.Voice, plan);
                     if (run.Extra is { } extra) SetExtraPlan(extra, plan);
                 }
+                if (run.Computer is { ToolId: { } id } computer && id == result.Id)
+                {
+                    computer.ToolId = null;
+                    SetComputerProgress(run, Tr("Действие завершено", "Action finished"), computer.Detail, activity: computer.Activity);
+                }
             }
             long finishedAt = Environment.TickCount64;
             Publish(agent, () => OnToolCallFinished(result, finishedAt));
         };
-        agent.CompactionStarted += () => Publish(agent, ShowCompacting);
-        agent.PreparingContext += status => Publish(agent, () => ShowPreparingContext(status), progress: true);
-        agent.ThinkingStarted += () => Publish(agent, ShowThinking);
-        agent.SubagentChanged += update => Publish(agent, () => OnSubagentChanged(update));
-        agent.ComputerUseStarted += () =>
+        agent.CompactionStarted += () =>
         {
-            if (!_runs.TryGetValue(agent, out var run) || run.ComputerUsing) return;
-            run.ComputerUsing = true;
-            UpdateComputerUseOverlay();
+            SetComputerPhase(agent, Tr("Сжатие контекста…", "Compacting context…"));
+            Publish(agent, ShowCompacting);
+        };
+        agent.PreparingContext += status =>
+        {
+            SetComputerPhase(agent, status);
+            Publish(agent, () => ShowPreparingContext(status), progress: true);
+        };
+        agent.ThinkingStarted += () =>
+        {
+            SetComputerPhase(agent, Tr("Думаю…", "Thinking…"));
+            Publish(agent, ShowThinking);
+        };
+        agent.SubagentChanged += update => Publish(agent, () => OnSubagentChanged(update));
+        agent.ComputerUseStarted += call =>
+        {
+            if (!_runs.TryGetValue(agent, out var run)) return;
+            run.Computer ??= new();
+            ShowComputerTool(run, call);
+            UpdateComputerUseOverlay(run);
         };
         agent.UsageReported += (model, usage) =>
         {
             if (_config.Provider == AgentProvider.Tooken) _usage.AddLocal(model, usage.PromptTokens + usage.CompletionTokens);
-            UpdateBalanceIndicator();
             if (_agent == agent) UpdateContextBanner();
+            else UpdateUsageFlyout();
         };
         agent.Warning += text => Publish(agent, () => AddNotice(text, true));
         agent.Stopped += text =>
@@ -118,7 +167,11 @@ public partial class MainWindow
             Publish(agent, () => ShowStop(text));
         };
         agent.Notice += text => Publish(agent, () => AddNotice(text));
-        agent.Retrying += (attempt, total) => Publish(agent, () => ShowReconnect(attempt, total));
+        agent.Retrying += (attempt, total) =>
+        {
+            SetComputerPhase(agent, Tr($"Переподключение {attempt}/{total}", $"Reconnecting {attempt}/{total}"));
+            Publish(agent, () => ShowReconnect(attempt, total));
+        };
         agent.ChatTitleChanged += () => SyncChat(agent, touched: false);
         agent.ChatCreated += () =>
         {
@@ -134,35 +187,90 @@ public partial class MainWindow
 
     async Task<bool> ConfirmTaskAsync(AgentRunner agent, ConfirmRequest request)
     {
-        if (_confirmOff && !request.AlwaysAsk) return true;
+        if (!request.RequiresPrompt(_confirmationMode)) return true;
         var run = _runs[agent];
         run.VoicePermission = request;
         run.VoicePermissionAnnounced = false;
+        RefreshComputerProgress(run);
         try
         {
             if (run.Extra == null) await WaitForActiveChatAsync(agent, run.Cancellation.Token);
             return await ConfirmAsync(request, run.Cancellation.Token);
         }
-        finally { run.VoicePermission = null; }
+        finally
+        {
+            run.VoicePermission = null;
+            RefreshComputerProgress(run);
+        }
     }
 
     AgentRunner? RunningChat(string path) =>
         _runs.Keys.FirstOrDefault(agent => agent.ChatPath is { } file && PathHelper.SamePath(path, file));
 
-    void UpdateComputerUseOverlay()
+    void UpdateComputerUseOverlay(ChatRun? preferred = null)
     {
-        if (_runs.Values.FirstOrDefault(run => run.ComputerUsing) is { } active)
+        var previous = _computerRun;
+        _computerRun = preferred ?? _runs.Values.FirstOrDefault(run => run.Computer != null);
+        if (_computerRun is { } active)
+        {
             _computerOverlay ??= new(Dispatcher, () =>
             {
-                if (!active.ComputerUsing || active.Cancellation.IsCancellationRequested) return;
-                if (CurrentRun == active) StopAgent();
-                else active.Cancellation.Cancel();
+                if (_computerRun is not { } run || run.Cancellation.IsCancellationRequested) return;
+                if (CurrentRun == run) StopAgent();
+                else run.Cancellation.Cancel();
             });
+            RefreshComputerProgress(active, immediately: active != previous);
+        }
         else
         {
             _computerOverlay?.Dispose();
             _computerOverlay = null;
         }
+    }
+
+    string? ComputerStreamPreview(string? text) => VoiceDetail(text) is { Length: >= 8 } preview ? preview : null;
+
+    void ShowComputerTool(ChatRun run, ToolCallEvent call)
+    {
+        var computer = run.Computer!;
+        computer.ToolId = call.Id;
+        computer.Draft = null;
+        var name = call.Name == "run_command" ? "exec_command" : call.Name;
+        var (glyph, label) = Describe(name, call.ArgumentsJson);
+        var command = name == "exec_command" ? VoiceDetail(CommandText(call.ArgumentsJson)) : null;
+        var subject = DescribeToolSubject(name, call.ArgumentsJson, command, forOverlay: true);
+        SetComputerProgress(run, ToolStatus(call) ?? label, computer.Reasoning ?? computer.Detail,
+            activity: new(glyph, label, subject.Text, subject.File != null));
+    }
+
+    void SetComputerPhase(AgentRunner agent, string status)
+    {
+        if (!_runs.TryGetValue(agent, out var run) || run.Computer is not { } computer) return;
+        computer.ToolId = null;
+        computer.Draft = null;
+        computer.Reasoning = null;
+        SetComputerProgress(run, status);
+    }
+
+    void SetComputerProgress(ChatRun run, string status, string? detail = null, bool streaming = false, ComputerUseOverlay.ToolActivity? activity = null)
+    {
+        var computer = run.Computer!;
+        if (status != computer.Status || !streaming) computer.Stream = null;
+        if (streaming) computer.Stream ??= new();
+        computer.Status = status;
+        computer.Activity = activity;
+        computer.Detail = detail;
+        RefreshComputerProgress(run);
+    }
+
+    void RefreshComputerProgress(ChatRun run, bool immediately = false)
+    {
+        if (_computerRun != run || run.Computer is not { } computer || _computerOverlay is not { } overlay) return;
+        if (run.VoicePermission is { } request)
+            overlay.SetProgress(Tr("Ожидаю подтверждения…", "Waiting for confirmation…"), text: VoiceDetail(request.Title), immediately: true);
+        else if (run.Question != null)
+            overlay.SetProgress(Tr("Ожидаю ответа…", "Waiting for your reply…"), computer.Activity, immediately: true);
+        else overlay.SetProgress(computer.Status, computer.Activity, computer.Detail, immediately, computer.Stream);
     }
 
     void SelectChat(AgentRunner agent)
@@ -185,7 +293,6 @@ public partial class MainWindow
             else _chatDrafts.Remove(previous);
         }
         _agent = agent;
-        UpdateExtraTasksButton();
         abandoned?.Cancellation.Cancel();
         if (leavingTemporary && VoiceShown) CancelVoice();
         var draft = agent.IsTemporary ? default : _chatDrafts.GetValueOrDefault(agent.ChatPath ?? "");
@@ -200,7 +307,17 @@ public partial class MainWindow
 
     void PublishDelta(AgentRunner agent, string? text, bool usesTools)
     {
-        if (!_runs.TryGetValue(agent, out var run) || run.Extra != null) return;
+        if (!_runs.TryGetValue(agent, out var run)) return;
+        if (run.Computer is { } computer)
+        {
+            if (text == null) computer.Draft = null;
+            else if (text.Length > 0)
+            {
+                var draft = (computer.Draft ??= new()).Append(text);
+                SetComputerProgress(run, Tr("Пишу…", "Writing…"), ComputerStreamPreview(draft.ToString()), streaming: true);
+            }
+        }
+        if (run.Extra != null) return;
         if (text == null)
         {
             Publish(agent, () => OnAssistantDelta(null, false));

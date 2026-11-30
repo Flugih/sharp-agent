@@ -9,7 +9,17 @@ public sealed class ComputerTools(bool automationOnly = false)
     static readonly string[] AppActions = ["launch", "windows", "tree", "click", "type", "scroll", "wait", "close"];
     internal static bool IsControl(string name) => name is Name or AppName;
     const int MaxTreeLines = 180, MaxShotSide = 1280;
-    readonly SemaphoreSlim _actions = new(1, 1);
+    sealed class TreeReferences
+    {
+        public readonly SemaphoreSlim Actions = new(1, 1);
+        public CancellationToken Run;
+        public int Next;
+        public TreeSnapshot? Latest;
+    }
+
+    sealed record TreeSnapshot(IntPtr Window, int Process, Dictionary<int, AutomationElement> Items);
+
+    TreeReferences _tree = new();
     readonly ScreenStateCache _screens = new();
     static readonly AutomationProperty[] Cached =
     [
@@ -23,9 +33,8 @@ public sealed class ComputerTools(bool automationOnly = false)
         ControlType.SplitButton, ControlType.Document,
     ];
     IntPtr _window, _browserWindow;
-    int _pid, _nextRef;
+    int _pid;
     Process? _launched;
-    Dictionary<int, AutomationElement> _refs = [];
     (Rect Window, int Left, int Top, int Width, int Height, double Scale)? _shot;
     readonly HashSet<int> _started = [], _trusted = [];
     int _asked;
@@ -63,7 +72,7 @@ public sealed class ComputerTools(bool automationOnly = false)
             Handler = tools.RunAsync,
             Confirmation = tools.Confirm,
         };
-        var app = new ComputerTools(automationOnly: true);
+        var app = new ComputerTools(automationOnly: true) { _tree = tools._tree };
         var parameters = (JsonObject)computer.Parameters.DeepClone();
         var properties = (JsonObject)parameters["properties"]!;
         properties["action"]!["enum"] = new JsonArray(AppActions.Select(action => (JsonNode?)JsonValue.Create(action)).ToArray());
@@ -84,7 +93,8 @@ public sealed class ComputerTools(bool automationOnly = false)
         var action = a.Optional("action");
         if (action == "launch")
             return new("Запустить программу?", $"{a.Required("path")} {a.Optional("arguments")}".Trim(), "Запустить", Danger: true);
-        if (action is not ("click" or "type" or "keys" or "scroll" or "close") || ResolveWindow(a.Optional("window")) is var window && window == IntPtr.Zero)
+        if (action is not ("click" or "type" or "keys" or "scroll" or "close") ||
+            ResolveWindow(a.Optional("window"), a.Optional("element")) is var window && window == IntPtr.Zero)
             return null;
         var pid = PidOf(window);
         if (IsBrowserWindow(window) || Allowed(action, pid)) return null;
@@ -103,13 +113,13 @@ public sealed class ComputerTools(bool automationOnly = false)
     {
         var action = a.Required("action");
         if (automationOnly && !AppActions.Contains(action)) throw new ToolException("это действие недоступно через API приложения — используй computer.");
-        await _actions.WaitAsync(ct);
+        await _tree.Actions.WaitAsync(ct);
         // UI Automation, ShowWindow and PrintWindow block on a hung program; Stop must not wait for them, the next action does.
         var work = Task.Run(() => DispatchAsync(action, a, c, ct));
         _ = work.ContinueWith(t =>
         {
             _ = t.Exception;
-            _actions.Release();
+            _tree.Actions.Release();
         }, TaskScheduler.Default);
         return await work.WaitAsync(ct);
     }
@@ -119,6 +129,11 @@ public sealed class ComputerTools(bool automationOnly = false)
         try
         {
             UpdateBrowserAccess(a, c);
+            if (_tree.Run != ct)
+            {
+                _tree.Run = ct;
+                _tree.Latest = null;
+            }
             if (ct != _run)
             {
                 _run = ct;
@@ -135,7 +150,7 @@ public sealed class ComputerTools(bool automationOnly = false)
                 "screenshot" => Screenshot(Target(a.Optional("window")), c, a),
                 "save_baseline" or "compare_baseline" => ScreenStateCache.Baseline(c, ScreenshotFrame(Target(a.Optional("window"))),
                     a.Required("baseline"), action == "save_baseline", a.Optional("ignore")),
-                "click" or "type" or "keys" or "scroll" or "close" => await AfterAsync(Target(a.Optional("window")), action, a, ct),
+                "click" or "type" or "keys" or "scroll" or "close" => await AfterAsync(Target(a.Optional("window"), a.Optional("element")), action, a, ct),
                 _ => throw new ToolException($"неизвестное действие '{action}'."),
             };
         }
@@ -230,14 +245,15 @@ public sealed class ComputerTools(bool automationOnly = false)
             await Task.Delay(seconds * 1000, ct);
             return $"Прошло {seconds} с.\n" + State(Target(null));
         }
-        if (window == null && _window == IntPtr.Zero) throw new ToolException("укажи окно из списка windows.");
+        if (window == null && _window == IntPtr.Zero && ResolveWindow(null, query) == IntPtr.Zero)
+            throw new ToolException("укажи окно из списка windows.");
         var clock = Stopwatch.StartNew();
         long nextPartial = 0;
         AutomationElement? element = null;
         do
         {
             ct.ThrowIfCancellationRequested();
-            var handle = ResolveWindow(window);
+            var handle = ResolveWindow(window, query);
             if (handle == IntPtr.Zero && state == "gone") return "Окно отсутствует.";
             if (handle != IntPtr.Zero)
             {
@@ -269,10 +285,13 @@ public sealed class ComputerTools(bool automationOnly = false)
         throw new ToolException($"за {seconds} с условие {state} не выполнено: {query ?? window}.");
     }
 
-    IntPtr ResolveWindow(string? window)
+    IntPtr ResolveWindow(string? window, string? element = null)
     {
         if (window?.Equals("browser", StringComparison.OrdinalIgnoreCase) == true)
             return IsBrowserWindow(_browserWindow) ? _browserWindow : IntPtr.Zero;
+        if (window == null && ReferenceNumber(element) is { } number && _tree.Latest is { } tree && tree.Items.ContainsKey(number))
+            return IsWindowVisible(tree.Window) && PidOf(tree.Window) == tree.Process && (!IsOwn(tree.Process) || IsBrowserWindow(tree.Window))
+                ? tree.Window : IntPtr.Zero;
         if (window == null || window.Equals(Id(_window), StringComparison.OrdinalIgnoreCase))
             return IsWindowVisible(_window) && PidOf(_window) == _pid ? _window : IntPtr.Zero;
         var windows = TopWindows();
@@ -284,9 +303,9 @@ public sealed class ComputerTools(bool automationOnly = false)
         return matches.FirstOrDefault().Handle;
     }
 
-    IntPtr Target(string? window)
+    IntPtr Target(string? window, string? element = null)
     {
-        var found = ResolveWindow(window);
+        var found = ResolveWindow(window, element);
         if (found == IntPtr.Zero) throw new ToolException("окно не найдено — укажи id из windows.");
         GuardTitle(found);
         // Everything inside a minimized window reports itself as off-screen.
@@ -304,11 +323,7 @@ public sealed class ComputerTools(bool automationOnly = false)
     void Use(IntPtr window)
     {
         int pid = window == IntPtr.Zero ? 0 : PidOf(window);
-        if (window != _window || pid != _pid)
-        {
-            _shot = null;
-            _refs.Clear();
-        }
+        if (window != _window || pid != _pid) _shot = null;
         _window = window;
         _pid = pid;
     }
@@ -333,8 +348,9 @@ public sealed class ComputerTools(bool automationOnly = false)
                 if (shown && lines.Count >= MaxTreeLines) omitted++;
                 else if (shown)
                 {
-                    refs[++_nextRef] = child;
-                    lines.Add($"{new string(' ', filter == null ? depth * 2 : 0)}#{_nextRef} {line}{(child.Cached.IsOffscreen ? " [вне экрана]" : "")}");
+                    int number = ++_tree.Next;
+                    refs[number] = child;
+                    lines.Add($"{new string(' ', filter == null ? depth * 2 : 0)}#{number} {line}{(child.Cached.IsOffscreen ? " [вне экрана]" : "")}");
                 }
                 Walk(child, shown && filter == null ? depth + 1 : depth);
             }
@@ -346,7 +362,7 @@ public sealed class ComputerTools(bool automationOnly = false)
         var changes = _screens.TreeChanges(window, PidOf(window), filter,
             popups.Prepend(root).SelectMany(item => Flatten(item, offscreen: true)).Select(ElementLabel).OfType<string>()
                 .Where(label => filter == null || label.Contains(filter, StringComparison.OrdinalIgnoreCase)));
-        _refs = refs;
+        _tree.Latest = new(window, PidOf(window), refs);
         var head = $"Окно «{TitleOf(window)}» ({Id(window)}). Элементы (#номер — для click/type):";
         if (lines.Count == 0)
             return head + (filter != null ? $"\nЭлементов с текстом «{filter}» нет."
@@ -409,11 +425,14 @@ public sealed class ComputerTools(bool automationOnly = false)
         return text.ToString();
     }
 
+    static int? ReferenceNumber(string? value) => value?.StartsWith('#') == true && int.TryParse(value.AsSpan(1), out int number) ? number : null;
+
     AutomationElement? Find(IntPtr window, string query, bool offscreen = false, bool partial = true)
     {
-        if (query.StartsWith('#') && int.TryParse(query[1..], out var number))
+        if (ReferenceNumber(query) is { } number)
         {
-            if (!_refs.TryGetValue(number, out var reference)) throw new ToolException($"ссылка {query} устарела — запроси tree этого окна.");
+            if (_tree.Latest is not { } tree || tree.Window != window || tree.Process != PidOf(window) || !tree.Items.TryGetValue(number, out var reference))
+                throw new ToolException($"ссылка {query} устарела — запроси tree этого окна.");
             try { return BelongsTo(reference, window) && (offscreen || !reference.Current.IsOffscreen) ? reference : null; }
             catch (ElementNotAvailableException) { return null; }
         }
@@ -506,6 +525,8 @@ public sealed class ComputerTools(bool automationOnly = false)
     static string Label(AutomationElement e) => e.Current.Name is { Length: > 0 } name ? $"«{AgentRunner.Clip(name, 60)}»"
         : e.Current.AutomationId is { Length: > 0 } id ? id : e.Current.LocalizedControlType;
 
+    static bool PatternNotImplemented(Exception ex) => ex is NotImplementedException or COMException { ErrorCode: unchecked((int)0x80004001) };
+
     async Task<string> ClickAsync(IntPtr window, AutomationElement? element, string button, ToolArgs a, CancellationToken ct)
     {
         if (element != null && button == "left")
@@ -529,26 +550,32 @@ public sealed class ComputerTools(bool automationOnly = false)
                 var label = Label(element);
                 var before = Observed(pattern);
                 var task = Task.Run(act, ct);
+                bool invoked = true;
                 try { await task.WaitAsync(TimeSpan.FromSeconds(2), ct); }
                 catch (TimeoutException)
                 {
                     _ = task.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
                     return $"Действие отправлено: {label}. Завершение пока не подтверждено.";
                 }
-                try
+                catch (Exception ex) when (PatternNotImplemented(ex)) { invoked = false; }
+                if (invoked)
                 {
-                    if (before == null) return $"Действие передано элементу {label}.";
-                    bool Confirmed(string? state) => pattern is SelectionItemPattern ? state == "выбран" : state != before;
-                    // Chromium, Electron and WebView2 apply the change asynchronously.
-                    var after = Observed(pattern);
-                    for (var clock = Stopwatch.StartNew(); !Confirmed(after) && clock.ElapsedMilliseconds < 1000; after = Observed(pattern))
-                        await Task.Delay(100, ct);
-                    return Confirmed(after) ? $"{label}: {after}." : $"{label}: отправлено, не подтверждено (сейчас {after}).";
+                    try
+                    {
+                        if (before == null) return $"Действие передано элементу {label}.";
+                        bool Confirmed(string? state) => pattern is SelectionItemPattern ? state == "выбран" : state != before;
+                        // Chromium, Electron and WebView2 apply the change asynchronously.
+                        var after = Observed(pattern);
+                        for (var clock = Stopwatch.StartNew(); !Confirmed(after) && clock.ElapsedMilliseconds < 1000; after = Observed(pattern))
+                            await Task.Delay(100, ct);
+                        return Confirmed(after) ? $"{label}: {after}." : $"{label}: отправлено, не подтверждено (сейчас {after}).";
+                    }
+                    catch (ElementNotAvailableException) { return $"Действие передано, элемент {label} исчез."; }
                 }
-                catch (ElementNotAvailableException) { return $"Действие передано, элемент {label} исчез."; }
             }
         }
         if (automationOnly) throw new ToolException("элемент не поддерживает действие через UI Automation. Для управления мышью используй computer.");
+        ct.ThrowIfCancellationRequested();
         Activate(window);
         System.Windows.Point point;
         if (element != null)
@@ -584,6 +611,7 @@ public sealed class ComputerTools(bool automationOnly = false)
                     : "точка недоступна в выбранном окне — обнови screenshot или tree.");
             var (down, up) = button == "right" ? (0x8, 0x10) : (0x2, 0x4);
             var labelAtPoint = element != null ? Label(element) : $"точке {a.Int("x", 0)}, {a.Int("y", 0)} снимка";
+            ct.ThrowIfCancellationRequested();
             Send(Enumerable.Repeat(new[] { Mouse(down), Mouse(up) }, button == "double" ? 2 : 1).SelectMany(x => x).ToArray());
             return $"Щелчок ({button}) отправлен по {labelAtPoint}.";
         }
@@ -603,8 +631,13 @@ public sealed class ComputerTools(bool automationOnly = false)
         if (element.Current.IsPassword) throw new ToolException("ввод в поле пароля недоступен.");
         var value = element.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) ? (ValuePattern)pattern : null;
         if (value?.Current.IsReadOnly == true) throw new ToolException("поле доступно только для чтения.");
-        if (mode == "replace" && value != null) value.SetValue(text);
-        else
+        bool replaced = false;
+        if (mode == "replace" && value != null)
+        {
+            try { value.SetValue(text); replaced = true; }
+            catch (Exception ex) when (PatternNotImplemented(ex)) { }
+        }
+        if (!replaced)
         {
             if (automationOnly) throw new ToolException("поле не поддерживает замену значения через API. Для ввода клавишами используй computer.");
             if (mode == "replace" && element.Current.ControlType != ControlType.Edit && element.Current.ControlType != ControlType.Document)
@@ -621,11 +654,13 @@ public sealed class ComputerTools(bool automationOnly = false)
         }
         var readable = element.TryGetCurrentPattern(TextPattern.Pattern, out var found) ? (TextPattern)found : null;
         string? Actual() => value?.Current.Value ?? readable?.DocumentRange.GetText(text.Length + 4).TrimEnd('\r');
+        bool numeric = text.Length > 0 && text.All(char.IsAsciiDigit);
+        bool Matches(string actual) => numeric ? actual.TrimEnd() == text : actual.ReplaceLineEndings() == text.ReplaceLineEndings();
         var actual = Actual();
-        for (var clock = Stopwatch.StartNew(); actual != null && actual.ReplaceLineEndings() != text.ReplaceLineEndings() && clock.ElapsedMilliseconds < 1000; actual = Actual())
+        for (var clock = Stopwatch.StartNew(); actual != null && !Matches(actual) && clock.ElapsedMilliseconds < 1000; actual = Actual())
             Thread.Sleep(100);
         if (actual == null) return "Замена отправлена; программа не предоставляет значение поля для проверки.";
-        if (actual.ReplaceLineEndings() != text.ReplaceLineEndings())
+        if (!Matches(actual))
             throw new ToolException($"после замены значение поля отличается от ожидаемого: «{AgentRunner.Clip(actual.ReplaceLineEndings(" "), 200)}».");
         return "Содержимое поля заменено и проверено.";
     }

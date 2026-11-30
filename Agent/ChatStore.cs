@@ -6,10 +6,7 @@ internal sealed record ChatFile(ChatHistory Messages, string? Title, string? Mod
 
 public sealed class ChatStore(string folder, string logsFolder)
 {
-    const string TimeFormat = "yyyy-MM-dd HH:mm:ss";
-
     public string Folder => folder;
-    string TrashFolder => Path.Combine(folder, "trash");
 
     public string NewPath() => Path.Combine(folder, $"chat_{DateTime.Now:yyyyMMdd_HHmmss}_{Guid.NewGuid():N}.jsonl");
 
@@ -66,44 +63,19 @@ public sealed class ChatStore(string folder, string logsFolder)
 
     public string? ImportLegacy() => Path.Combine(folder, "current.json") is var legacy && File.Exists(legacy) ? Move(legacy, NewPath()) : null;
 
-    public string MoveToTrash(string path) => MoveTo(path, TrashFolder, DateTime.Now);
-
-    public string Restore(string path)
-    {
-        DateTime? updated = null;
-        try
-        {
-            if (ChatJournal.IsJournal(path)) updated = ChatJournal.ReadIndex(path).Header.Updated;
-            else if (DateTime.TryParseExact(Str(ReadRoot(path)["updated"]), TimeFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var time))
-                updated = time;
-        }
-        catch { }
-        var restored = MoveTo(path, folder, null);
-        if (updated is { } previous)
-            try { File.SetLastWriteTime(restored, previous); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-        return restored;
-    }
-
     public void DeleteForever(string path)
     {
-        foreach (var artifact in ArtifactsOf(path))
+        var artifacts = ArtifactsOf(path);
+        File.Delete(path);
+        foreach (var artifact in artifacts.Append(ChatJournal.IndexPath(path)).Append(ChatJournal.LegacyPath(path)))
             try { File.Delete(artifact); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-        File.Delete(path);
-        File.Delete(ChatJournal.IndexPath(path));
-        File.Delete(ChatJournal.LegacyPath(path));
     }
 
-    public int TrashCount() => ChatFiles(TrashFolder).Count();
-
-    internal FileInfo[] ListChatFiles() => ChatFiles(folder)
-        .OrderByDescending(file => file.LastWriteTimeUtc).ThenBy(file => file.Name, StringComparer.OrdinalIgnoreCase).ToArray();
-
-    public List<ChatSummary> ListTrash() => Summaries(ChatFiles(TrashFolder));
-
-    static IEnumerable<FileInfo> ChatFiles(string directory) => Directory.Exists(directory)
-        ? new DirectoryInfo(directory).EnumerateFiles("chat_*.json*").Where(file => file.Extension is ".json" or ".jsonl") : [];
+    internal FileInfo[] ListChatFiles() => Directory.Exists(folder)
+        ? new DirectoryInfo(folder).EnumerateFiles("chat_*.json*").Where(file => file.Extension is ".json" or ".jsonl")
+            .OrderByDescending(file => file.LastWriteTimeUtc).ThenBy(file => file.Name, StringComparer.OrdinalIgnoreCase).ToArray()
+        : [];
 
     internal static List<ChatSummary> Summaries(IEnumerable<FileInfo> files)
     {
@@ -205,14 +177,6 @@ public sealed class ChatStore(string folder, string logsFolder)
                 .OfType<string>().ToList();
         }
         catch { return []; }
-    }
-
-    static string MoveTo(string path, string directory, DateTime? touched)
-    {
-        Directory.CreateDirectory(directory);
-        var target = Move(path, Unique(directory, Path.GetFileNameWithoutExtension(path), Path.GetExtension(path)));
-        if (touched is { } time) File.SetLastWriteTime(target, time);
-        return target;
     }
 
     static string Move(string path, string target)

@@ -38,6 +38,7 @@ public sealed class UiState
     public string? Theme { get; set; }
     public bool LargeChatText { get; set; }
     public double VoiceSpeed { get; set; } = 1;
+    public bool DuckOtherApps { get; set; } = true;
     public bool RussianVoiceInput { get; set; }
     public bool EnglishVoiceInput { get; set; }
     public bool MixedVoiceInput { get; set; }

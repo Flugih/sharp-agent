@@ -68,7 +68,6 @@ public partial class MainWindow
         }
         _loadingModelCatalog = false;
         _selectedModel = _config.Model;
-        ModelButton.ToolTip = ProviderName(provider) + (_provider is ChatGptClient ? "\nЗапросы расходуют вашу подписку ChatGPT" : "");
         UpdateModelEffort();
         HideBanner("plan");
         if (_provider != null) HideBanner("key");
@@ -84,7 +83,7 @@ public partial class MainWindow
         _usage.Reset();
         _usageUnavailable = false;
         _usageError = null;
-        UpdateBalanceIndicator();
+        UpdateContextBanner();
         if (_provider is not ChatGptClient) _ = _chatGpt.RenewAsync();
         if (_provider == null) return;
         if (cached?.UpdatedUtc is not { } updated || DateTimeOffset.UtcNow - updated >= TimeSpan.FromDays(1))
@@ -94,8 +93,7 @@ public partial class MainWindow
 
     private void OnLimitsChanged()
     {
-        UpdateBalanceIndicator();
-        if (FlyoutShows(UsageCard)) BuildUsagePanel();
+        UpdateUsageFlyout();
         if ((_provider as ChatGptClient)?.LimitMessage is { } limit)
             ShowBanner("plan", Glyphs.Warning, "Ограничение подписки ChatGPT", limit, Tr("Управлять использованием", "Manage usage"), () => FileActions.OpenUrl(ChatGptClient.UsageUrl), warning: true);
         else HideBanner("plan");
@@ -399,7 +397,6 @@ public partial class MainWindow
         if (provider == previous.Provider || !SaveEnvChoice("AGENT_PROVIDER", provider.ToString().ToLowerInvariant())) return;
         CloseFlyout();
         ApplyProvider();
-        UpdateContextBanner();
         await ShowModelChangeAsync(previous);
     });
 
@@ -413,6 +410,7 @@ public partial class MainWindow
     private ContextMenu ModelMenu(Button picker, AgentProvider provider, Action<string> choose)
     {
         var menu = new ContextMenu { PlacementTarget = picker, MaxHeight = 360, MinWidth = picker.ActualWidth };
+        if (picker == ModelButton) menu.Placement = PlacementMode.Top;
         var names = _modelNames.GetValueOrDefault(provider);
         var current = picker == ModelButton ? CurrentModel() : picker.Content as string;
         foreach (var model in picker.Tag as IEnumerable<string> ?? [])
@@ -446,12 +444,15 @@ public partial class MainWindow
         ModelNameText.Visibility = VisibleIf(!loading);
         var label = ModelNameText.Text = model != null ? ModelDisplayName(model) : loading ? Tr("Загрузка моделей…", "Loading models…")
             : _provider != null ? Tr("Модели недоступны", "Models unavailable") : Tr("Выбрать модель", "Choose a model");
-        bool showEffort = model != null && (levels.Length > 0 || _state.FastMode);
-        ModelEffortText.Visibility = VisibleIf(showEffort);
-        ModelEffortText.Text = (_state.FastMode ? Tr("Быстро · ", "Fast · ") : "") +
-            (effort != null ? Tr(EffortNames[effort].Russian, EffortNames[effort].English) : Tr("Обычное", "Default"));
-        AutomationProperties.SetName(ModelButton, showEffort ? Tr($"Модель {label}, рассуждение: {ModelEffortText.Text}", $"Model {label}, reasoning: {ModelEffortText.Text}")
-            : model != null ? Tr($"Модель {label}", $"Model {label}") : label);
+        var name = model != null ? Tr($"Модель {label}", $"Model {label}") : label;
+        if (model != null && (levels.Length > 0 || _state.FastMode))
+        {
+            var effortLabel = (_state.FastMode ? Tr("Быстро · ", "Fast · ") : "") +
+                (effort != null ? Tr(EffortNames[effort].Russian, EffortNames[effort].English) : Tr("Обычное", "Default"));
+            name = Tr($"Модель {label}, рассуждение: {effortLabel}", $"Model {label}, reasoning: {effortLabel}");
+        }
+        AutomationProperties.SetName(ModelButton, name);
+        ModelButton.ToolTip = name + (_provider is ChatGptClient ? Tr("\nЗапросы расходуют вашу подписку ChatGPT", "\nRequests count toward your ChatGPT subscription") : "");
     }
 
     private MenuItem EffortMenuItem(string[] levels, Func<bool> toggleModels)
@@ -532,7 +533,7 @@ public partial class MainWindow
         {
             Style = Theme.Style("IconToggle"), Content = Glyphs.Lightning, Width = 28, Height = 28, IsChecked = _state.FastMode,
             HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
-            ToolTip = Tr("Параллельный поиск и больше независимых проверок с субагентами", "Parallel searches and more independent checks with subagents"),
+            ToolTip = Tr("Параллельные проверки по необходимости, если включены субагенты", "Parallel checks when useful and subagents are enabled"),
         };
         AutomationProperties.SetName(lightning, Tr("Быстрый режим", "Fast mode"));
         lightning.Checked += (_, _) => SetFastMode(true);

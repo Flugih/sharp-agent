@@ -14,6 +14,10 @@ public partial class CompactChatWindow : Window
     {
         _answerView = answerView;
         InitializeComponent();
+        AddHandler(Mouse.QueryCursorEvent, new QueryCursorEventHandler((_, e) =>
+        {
+            if (e.Cursor == Cursors.IBeam) e.Cursor = Cursors.Arrow;
+        }), handledEventsToo: true);
     }
 
     internal string Draft

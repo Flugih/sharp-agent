@@ -223,14 +223,14 @@ partial class AgentRunner
         var checkpoint = TaskMemory.Load(tools.Context, ChatPath, Str(MetaOf(LastUser())?[SentAtField]), _history.Count);
         return PromptText(
         "Пользователь возобновил прерванную задачу. Продолжи текущий запрос с сохранённого места. " +
-        "Успешные изменения уже внесены. Выполняй оставшиеся действия, а после отменённой команды сначала " +
-        "проверь её результат на диске: она могла успеть внести изменения.\n",
+        "Успешные изменения уже внесены. Выполняй оставшиеся действия.\n",
         "The user resumed an interrupted task. Continue from where it stopped. Successful changes are already in place. " +
-        "Complete the remaining work. If a command was cancelled, check its result on disk first because it may have made changes.\n") +
+        "Complete the remaining work.\n") +
         (checkpoint is { ChangedFiles.Length: > 0 } ? "\nИзменённые файлы:\n" + string.Join("\n", checkpoint.ChangedFiles) + "\n" : "") +
         (checkpoint?.Plan is { Length: > 0 } plan ? "\n" + plan + "\n" : "") +
         (checkpoint?.Pending is { Length: > 0 } pending ? PromptText(
-            "\nНеподтверждённый итог операций: ", "\nOperations with unconfirmed outcomes: ") + string.Join(", ", pending) + "\n" : "") +
+            "\nНеподтверждённый итог операций. Проверь его один раз по состоянию окна или файла: ",
+            "\nOperations with unconfirmed outcomes. Check once using the relevant window or file: ") + string.Join(", ", pending) + "\n" : "") +
         string.Join("\n", CurrentActions().Where(entry => entry.Call.Name != "use_plugin").TakeLast(18).Select(entry =>
         {
             var output = Str(entry.Result["content"]) ?? "";

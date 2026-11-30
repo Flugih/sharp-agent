@@ -7,16 +7,17 @@ public sealed record ToolOutcome(string Output, bool IsError, bool IsWarning = f
     internal FileChange[]? Changes { get; init; }
     internal string? CompletedCommand { get; init; }
     internal string? SavedOutput { get; init; }
+    internal IReadOnlyList<ToolImage> Images { get; init; } = [];
 }
 
 public sealed partial class ToolRegistry
 {
     const int MaxToolOutputChars = 100_000;
     static readonly HashSet<string> UnsafeInSandbox = ["exec_command", "run_plugin", ComputerTools.Name, ComputerTools.AppName, ScriptRegistry.Name, BrowserTools.Name, WebResearch.Name,
-        ComputerInventory.FindFolders, ComputerInventory.ListApps];
+        ComputerInventory.FindFolders, ComputerInventory.ListApps, HardwarePorts.Name];
     static readonly HashSet<string> ReadOnly =
         ["list_directory", "get_file_info", "search_files", "get_system_info", "read_log", "use_plugin", LocalContractEngine.Name, LocalResearchEngine.Name, ToolOutputStore.Name, "local_batch", WebResearch.Name,
-            ComputerInventory.FindFolders, ComputerInventory.ListApps];
+            ComputerInventory.FindFolders, ComputerInventory.ListApps, HardwarePorts.Name];
     static readonly string[] ErrorPrefixes = ["Ошибка", "Пользователь отклонил", "Отменено", "Выполнение было прервано", "Error:"];
     readonly Dictionary<string, AgentTool> _byName;
     readonly List<AgentTool> _tools;
@@ -52,7 +53,7 @@ public sealed partial class ToolRegistry
         _tools = FileTools.All().Concat(ComputerInventory.All()).Concat(ShellTools.All(_sessions)).Concat(CommandLog.All()).Concat(ImageTools.All())
             .Concat(PluginTools.All()).Concat(ComputerTools.All()).Concat(AgentKnowledge.All()).Append(ScriptRegistry.Tool()).Append(BrowserTools.Tool()).Append(LocalTestTools.Tool())
             .Append(LocalResearchEngine.Tool()).Append(LocalContractEngine.Tool()).Append(ToolOutputStore.Tool()).Append(BatchTool()).Append(PatchTool.Tool())
-            .Append(WebResearch.Tool()).Append(WordEdits.Tool())
+            .Append(WebResearch.Tool()).Append(WordEdits.Tool()).Append(HardwarePorts.Tool())
             .Where(t => !readOnly || IsReadOnly(t.Name)).ToList();
         _byName = _tools.ToDictionary(t => t.Name);
     }
@@ -70,7 +71,7 @@ public sealed partial class ToolRegistry
     public static bool CommandFailed(string output) => CommandLog.ResultOf(output) is { } result && result != "код 0";
 
     public async Task<ToolOutcome> ExecuteAsync(string name, string argumentsJson, Func<ConfirmRequest, Task<bool>>? confirm,
-        CancellationToken ct, Action? executionStarted = null, bool allowBrowser = false)
+        CancellationToken ct, Action? executionStarted = null, bool allowBrowser = false, Action? executionWaiting = null)
     {
         if (!_byName.TryGetValue(name, out var tool) || ComputerTools.IsControl(name) && !Context.ComputerUse)
             return Error($"Ошибка: неизвестный инструмент '{name}'.");
@@ -89,20 +90,19 @@ public sealed partial class ToolRegistry
         try
         {
             ct.ThrowIfCancellationRequested();
-            if (opaque) Context.FileAccess.RequireExclusiveAccess(reserve: false);
             if (await ConfirmExternalPathsAsync(name, args, confirm)) ToolContext.AllowNetwork();
             var request = tool.Confirmation?.Invoke(toolArgs, Context);
-            if (confirm != null && name == "exec_command" && request != null)
-                request = request with { AlwaysAsk = true, Note = request.Note + "\n" + Tr("Команда может обращаться к файлам вне проекта.",
-                    "The command can access files outside the project.") };
+            if (ComputerTools.IsControl(name))
+                request = request is { } specific ? specific with { AlwaysAsk = true } : new(
+                    Tr("Разрешить управление компьютером?", "Allow computer use?"), toolArgs.Required("action"), Tr("Разрешить", "Allow"), AlwaysAsk: true);
             if (request != null)
             {
                 if (confirm == null && request.AlwaysAsk) return Error("Ошибка: для этого действия нужно подтверждение пользователя.");
                 if (confirm != null && !await confirm(request)) return Error(Declined);
                 toolArgs.ConfirmedRevision = request.Revision;
             }
+            if (opaque) await Context.FileAccess.AcquireExclusiveAsync(ct, executionWaiting);
             ct.ThrowIfCancellationRequested();
-            if (opaque) Context.FileAccess.RequireExclusiveAccess(reserve: true);
             executionStarted?.Invoke();
             return await Task.Run(async () =>
             {
@@ -124,7 +124,7 @@ public sealed partial class ToolRegistry
                     output = output[..MaxToolOutputChars] + $"\n... (результат обрезан до {MaxToolOutputChars} символов)";
                 return new ToolOutcome(output, error, warning, diff) { Change = change, SavedOutput = saved,
                     Changes = toolArgs.PatchChanges?.Select(item => FileChanges.RecordPatch(Context, item)).ToArray(),
-                    CompletedCommand = toolArgs.CompletedCommand };
+                    CompletedCommand = toolArgs.CompletedCommand, Images = toolArgs.Images };
             }, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -139,7 +139,7 @@ public sealed partial class ToolRegistry
 
         Task<bool> AskToRetryAsync(string path) => confirm!(new(Tr("Документ открыт в другой программе", "Document is open in another app"), path,
             Tr("Повторить", "Retry"), Note: Tr("Закройте документ в другой программе и нажмите «Повторить».",
-                "Close the document in the other app, then select Retry."), AlwaysAsk: true, CancelAction: Tr("Отмена", "Cancel")));
+                "Close the document in the other app, then select Retry."), AlwaysAsk: true, CancelAction: Tr("Отмена", "Cancel")) { NeedsUserAction = true });
     }
 
     const string Declined = "Пользователь отклонил это действие. Не повторяй его без явной просьбы пользователя.";
@@ -149,7 +149,6 @@ public sealed partial class ToolRegistry
         if (Context.SandboxRoot != null || ExternalPaths(name, args) is not { Length: > 0 } paths) return false;
         if (confirm == null) throw new ToolException("Для доступа к пути вне проекта нужно подтверждение пользователя.");
         bool network = paths.Any(Context.IsForeignShare);
-        if (name == "exec_command" && !network) return false;
         var note = network ? Tr("При обращении к сетевому пути Windows может передать данные для входа в вашу учётную запись.",
             "Windows may send your sign-in credentials when accessing a network path.") : Tr("Действие затронет пути за пределами текущей рабочей папки.",
             "This action accesses paths outside the current working folder.");

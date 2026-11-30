@@ -4,12 +4,7 @@
         <ui:PillRadiusConverter x:Key="PillRadius"/>
 
         <SolidColorBrush x:Key="Bg" Color="#181818"/>
-        <Color x:Key="ComputerCyan">#23D9FF</Color>
-        <Color x:Key="ComputerBlue">#2665FF</Color>
-        <Color x:Key="ComputerViolet">#9355FF</Color>
-        <SolidColorBrush x:Key="ComputerBadgeBg" Color="#F20A1327"/>
-        <SolidColorBrush x:Key="ComputerBadgeHalo" Color="#44376DFF"/>
-        <SolidColorBrush x:Key="ComputerBadgeText" Color="#F1F6FF"/>
+        <Color x:Key="ComputerBlue">#2780FF</Color>
         <SolidColorBrush x:Key="ChromeBg" Color="#202020"/>
         <SolidColorBrush x:Key="Surface" Color="#222222"/>
         <SolidColorBrush x:Key="CompactTranscriptBg" Color="#222222"/>

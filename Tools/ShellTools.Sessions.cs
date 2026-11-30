@@ -7,7 +7,7 @@ partial class ShellTools
         var schema = Schema.Object(new Prop("command", "string", "Command to run."),
             new Prop("working_directory", "string", "Working directory."), new Prop("shell", "string", "Shell, defaults to PowerShell.", Enum: ["powershell", "cmd"]),
             new Prop("timeout_seconds", "integer", "Deadline, at most 1800 seconds."),
-            new Prop("yield_ms", "integer", "Omit to wait for the final result in one call. Set only if you have independent work to do while the command runs. Build and test checks always wait."),
+            new Prop("yield_ms", "integer", "Legacy option. Agent calls wait for the final result in one call."),
             new Prop("session_id", "string", "Wait for the final result of a running command session."));
         schema["properties"]!["commands"] = new JsonObject { ["type"] = "array", ["maxItems"] = 6,
             ["description"] = "Run independent commands in the same directory.", ["items"] = new JsonObject { ["type"] = "string" } };
@@ -38,6 +38,36 @@ partial class ShellTools
         var match = FileInspection().Match(command);
         return match.Success ? match.Groups["path"].Value : null;
     }
+
+    internal static (string Key, string Output)? DiagnosticProbe(ToolArgs args, string output)
+    {
+        if (ShellOf(args) != CommandShell.PowerShell || args.Array("commands").Count > 0 ||
+            args.Optional("command") is not { Length: <= 4096 } command || CommandLog.ResultOf(output) != "код 0") return null;
+        var checks = new List<string>();
+        var labels = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var part in command.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (DiagnosticLabel().Match(part) is { Success: true } label) labels.Add(label.Groups["label"].Value.Trim());
+            else if (DiagnosticCommand().IsMatch(part)) checks.Add(Regex.Replace(part, @"[ \t]+", " "));
+            else return null;
+        }
+        if (checks.Count == 0) return null;
+        var lines = output.Split('\n').Skip(CommandLog.IdOf(output) == null ? 1 : 2).Select(line => line.TrimEnd('\r', ' ', '\t'));
+        return (string.Join("; ", checks), string.Join('\n', lines.Where(line => !labels.Contains(line.Trim()) && !HttpDate().IsMatch(line))));
+    }
+
+    [GeneratedRegex("""\AWrite-Output[ \t]+(?:'(?<label>[^'\r\n]*)'|"(?<label>[^"$`\r\n]*)")\z""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DiagnosticLabel();
+
+    [GeneratedRegex("""
+        \A(?:wsl(?:\.exe)?[ \t]+(?:-l|--list)(?:[ \t]+(?:-v|--verbose|--running))?|
+        curl\.exe(?:[ \t]+(?:-[sSI]+|--head|--silent|--show-error|--max-time[ \t]+\d+))*[ \t]+https?://(?:localhost|127\.0\.0\.1|\[::1\]):\d+(?:/[\w./-]*)?|
+        Get-CimInstance[ \t]+Win32_Process[ \t]+-Filter[ \t]+"Name='wsl\.exe'"[ \t]*\|[ \t]*Select-Object[ \t]+ProcessId,[ \t]*CommandLine)\z
+        """, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.IgnorePatternWhitespace)]
+    private static partial Regex DiagnosticCommand();
+
+    [GeneratedRegex(@"\ADate: [A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT\z", RegexOptions.CultureInvariant)]
+    private static partial Regex HttpDate();
 
     [GeneratedRegex("""
         \A\s*(?:

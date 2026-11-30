@@ -4,7 +4,7 @@ internal static class ToolDefinitionSelection
 {
     const string WebScheme = @"https?\\?:(?:\\?/){2}";
     const string DocumentRequest = @"(?i)\b(?:docx|xlsx|pptx|pdf|csv|json|word|documents?|spreadsheet)\b|документ|таблиц|отч[её]т";
-    internal static readonly string[] Groups = ["all", "files", "code", "documents", "browser", "browser_capture", "computer", "media", "plugins", "git", "tests", "web"];
+    internal static readonly string[] Groups = ["all", "files", "code", "documents", "browser", "browser_capture", "computer", "media", "plugins", "git", "tests", "web", "hardware"];
 
     internal static JsonObject EnableDefinition() => new()
     {
@@ -32,6 +32,8 @@ internal static class ToolDefinitionSelection
         if (WebRequest(request)) groups.Add("web");
         if (Regex.IsMatch(request, @"(?i)\b(?:image|audio|video)\b|картинк|изображен|видео|аудио")) groups.Add("media");
         if (Regex.IsMatch(request, @"(?i)\bplugins?\b|плагин")) groups.Add("plugins");
+        if (Regex.IsMatch(request, @"(?i)(?<![\w.])(?:usb\d*|com\d*|lpt\d*|rs[- ]?232|serial ports?|hardware ports?|parallel ports?)\b|юсб|юэсби|(?:аппаратн\w*|физическ\w*|последовательн\w*|параллельн\w*)\s+порт|порт\w*\s+(?:на\s+)?(?:пк|компьютер)"))
+            groups.Add("hardware");
         if (Regex.IsMatch(request, @"(?i)\b(?:git|commit|branch)\b|коммит|ветк")) groups.Add("git");
         var checks = Regex.Replace(request, @"(?i)\bno tests\b|без тестов", "");
         if (Regex.IsMatch(checks, @"(?i)\b(?:tests?|testing|coverage)\b|тест|покрыти")) groups.Add("tests");
@@ -69,6 +71,7 @@ internal static class ToolDefinitionSelection
         "browser_capture" => name is BrowserTools.Name or ComputerTools.Name,
         "web" => name == WebResearch.Name,
         "computer" => ComputerTools.IsControl(name),
+        "hardware" => name is HardwarePorts.Name or ToolOutputStore.Name,
         "media" => name is "generate_image" or "image_edit" or "use_plugin" or "run_plugin",
         "plugins" => name is "use_plugin" or "run_plugin",
         "files" => name is "exec_command" or "read_log" or "list_directory" or "get_file_info" or "search_files" or LocalContractEngine.Name or
